@@ -1028,8 +1028,8 @@ local aim = {
     slowUntil = nil,
 }
 
-local AIM_LOW_SENS = 0.10   -- slider minimum: sensitivity forced on fresh lock
-local AIM_LOCK_SLOW = 0.5   -- seconds held at that minimum
+local AIM_LOW_SENS = 0.08   -- slider minimum: sensitivity forced on fresh lock
+local AIM_LOCK_SLOW = 0.8   -- seconds held at that minimum
 
 local OFF_CHEST_UP    = V3new(0, 0.75, 0)
 local OFF_CHEST_DOWN  = V3new(0, -0.8, 0)
