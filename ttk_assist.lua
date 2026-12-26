@@ -89,6 +89,7 @@ local CFG = {
     espRange      = 600,
     espMaxTargets = 24,
     espThickness  = 1,
+    updateHz      = 60,
 }
 
 local AIM_PARTS = { "Head", "Chest", "Torso", "Legs" }
@@ -103,7 +104,7 @@ local PAL = {
 }
 
 local CONFIG_FILE = "ttk_assist_config.lua"
-local INT_KEYS = { "aimPart", "aimFov", "espRange", "espMaxTargets", "espThickness" }
+local INT_KEYS = { "aimPart", "aimFov", "espRange", "espMaxTargets", "espThickness", "updateHz" }
 local LEGACY_PARTS = { Cabeza = 0, Head = 0, Pecho = 1, Chest = 1, Torso = 2, Piernas = 3, Legs = 3 }
 
 local function clamp255(v)
@@ -125,6 +126,7 @@ local function normalizeConfig()
     CFG.espRange = math_max(100, math_min(2500, CFG.espRange or 600))
     CFG.espMaxTargets = math_max(1, math_min(64, CFG.espMaxTargets or 24))
     CFG.espThickness = math_max(1, math_min(5, CFG.espThickness or 1))
+    CFG.updateHz = math_max(15, math_min(360, CFG.updateHz or 60))
 end
 
 local function applyLoaded(data)
@@ -290,12 +292,13 @@ pcall(function() HUD_FONT = Drawing.Fonts.Monospace end)
 local function newDraw(kind)
     local ok, o = pcall(Drawing.new, kind)
     if not ok or o == nil then return nil end
-    drawObjs[#drawObjs + 1] = o
+    drawObjs[o] = true
     return o
 end
 
 local function removeDraw(o)
     if o == nil then return end
+    drawObjs[o] = nil
     pcall(function() o:Remove() end)
 end
 
@@ -332,6 +335,20 @@ local function updateFovCircle(cx, cy)
         fc.obj.Visible = false
         fc._vis = false
     end
+end
+
+-- ===== hot-path helpers =====================================================
+-- Static functions for pcall so hot loops don't allocate a closure per call.
+
+local function propGet(obj, key) return obj[key] end
+local function findByChild(obj, name) return obj:FindFirstChild(name) end
+local function findByClass(obj, cls) return obj:FindFirstChildOfClass(cls) end
+local function findAnyChild(obj, names)
+    for i = 1, #names do
+        local ok, v = pcall(findByChild, obj, names[i])
+        if ok and v ~= nil then return v end
+    end
+    return nil
 end
 
 -- ===== team / allies ========================================================
@@ -388,7 +405,8 @@ end
 
 local function isAlly(p, ch)
     local name = nil
-    pcall(function() name = p.Name end)
+    local okN, nv = pcall(propGet, p, "Name")
+    if okN then name = nv end
     if name ~= nil and S.allyNames[tostring(name)] == true then return true end
     if CFG.teamFilter and S.myTeam ~= nil then
         local tp = cachedTeam(p, ch)
@@ -404,16 +422,21 @@ local function othersSorted()
     return list
 end
 
-local function refreshPlayers()
-    local list = {}
-    local kids = nil
-    pcall(function() kids = Players:GetChildren() end)
-    if kids == nil then return end
-    for i = 1, #kids do
-        local p = kids[i]
-        if p ~= LP then list[#list + 1] = p end
+local function refreshPlayers(force)
+    local now = os_clock()
+    if force or S._playersAt == nil or (now - S._playersAt) >= 0.75 then
+        S._playersAt = now
+        local list = {}
+        local kids = nil
+        pcall(function() kids = Players:GetChildren() end)
+        if kids ~= nil then
+            for i = 1, #kids do
+                local p = kids[i]
+                if p ~= LP then list[#list + 1] = p end
+            end
+            S.players = list
+        end
     end
-    S.players = list
     local my = nil
     pcall(function() my = LP.Character end)
     if my ~= nil then S.myChar = my end
@@ -498,6 +521,31 @@ local function destroyEntry(e)
     removeDraw(e.line)
     removeDraw(e.label)
     removeDraw(e.hp)
+end
+
+-- Free ESP drawings and per-player scan records for players that left.
+-- Runs even while ESP is off, otherwise those references (and the character
+-- models they hold) pile up all session and the VM gets slower and slower.
+local function pruneGonePlayers()
+    for p, e in pairs(S.entries) do
+        local ok, par = pcall(function() return p.Parent end)
+        if not ok or par == nil then
+            destroyEntry(e)
+            S.entries[p] = nil
+        end
+    end
+    if S.recs ~= nil then
+        for p in pairs(S.recs) do
+            local ok, par = pcall(function() return p.Parent end)
+            if not ok or par == nil then S.recs[p] = nil end
+        end
+    end
+    if S.teamCache ~= nil then
+        for p in pairs(S.teamCache) do
+            local ok, par = pcall(function() return p.Parent end)
+            if not ok or par == nil then S.teamCache[p] = nil end
+        end
+    end
 end
 
 local function projectBox(t)
@@ -671,9 +719,12 @@ local function updateEsp(vw, vh)
     for p, e in pairs(S.entries) do
         if (e.lastSeen or 0) < ef then
             hideEntry(e)
-            if (e.lastSeen or 0) < ef - 60 then
+            local gone = false
+            pcall(function() gone = p.Parent == nil end)
+            if gone then
                 destroyEntry(e)
                 S.entries[p] = nil
+                if S.recs ~= nil then S.recs[p] = nil end
             end
         end
     end
@@ -683,6 +734,8 @@ end
 
 local HEALTH_NAMES = { "Health", "HP", "CurrentHealth", "health", "hp" }
 local MAXHP_NAMES = { "MaxHealth", "MaxHP", "maxHealth", "maxhp" }
+local TORSO_NAMES = { "Torso", "UpperTorso", "Torso2" }
+local LEG_NAMES = { "Left Leg", "Right Leg", "LeftUpperLeg", "RightUpperLeg" }
 
 local function findNumberValue(root, names)
     if root == nil then return nil end
@@ -703,15 +756,21 @@ local function readHealth(rec)
     local hum = rec.hum
     if hum ~= nil then
         if S.humHealthMode == nil then
-            local ok, v = pcall(function() return hum.Health end)
+            local ok, v = pcall(propGet, hum, "Health")
             S.humHealthMode = (ok and type(v) == "number")
         end
         if S.humMaxMode == nil then
-            local ok, v = pcall(function() return hum.MaxHealth end)
+            local ok, v = pcall(propGet, hum, "MaxHealth")
             S.humMaxMode = (ok and type(v) == "number")
         end
-        if S.humHealthMode then hp = hum.Health end
-        if S.humMaxMode then maxHp = hum.MaxHealth end
+        if S.humHealthMode then
+            local okV, v = pcall(propGet, hum, "Health")
+            if okV then hp = v end
+        end
+        if S.humMaxMode then
+            local okV, v = pcall(propGet, hum, "MaxHealth")
+            if okV then maxHp = v end
+        end
     end
     if hp == nil or maxHp == nil then
         if not rec.healthScanned then
@@ -737,28 +796,42 @@ end
 
 -- Fresh scan every frame (the original technique): read each player's
 -- Character and parts straight from the tree, no caches, no polls.
-local function scanChar(ch, playerObj, camPos)
-    local head = nil
-    pcall(function() head = ch:FindFirstChild("Head") end)
+local function scanChar(ch, playerObj, camPos, rec)
+    local okH, head = pcall(findByChild, ch, "Head")
+    if not okH then head = nil end
     if head == nil then return nil end
     local hp, maxHp = nil, nil
-    local hum = nil
-    pcall(function() hum = ch:FindFirstChildOfClass("Humanoid") end)
-    local rec = { char = ch, player = playerObj, head = head, hum = hum, label = playerObj.Name }
+    local okHum, hum = pcall(findByClass, ch, "Humanoid")
+    if not okHum then hum = nil end
+    if rec == nil then rec = {} end
+    if rec.char ~= ch then
+        rec.char = ch
+        rec.healthScanned = false
+        rec.hpObj = nil
+        rec.maxObj = nil
+    end
+    rec.player = playerObj
+    rec.head = head
+    rec.hum = hum
+    local okName, nm = pcall(propGet, playerObj, "Name")
+    rec.label = okName and nm or "?"
     hp, maxHp = readHealth(rec)
     if hp == nil or hp <= 0 then return nil end
     local pos = nil
-    pcall(function() pos = head.Position end)
+    local okP, pv = pcall(propGet, head, "Position")
+    if okP then pos = pv end
     if pos == nil then return nil end
-    local torso, leg = nil, nil
-    pcall(function()
-        torso = ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso") or ch:FindFirstChild("Torso2")
-        leg = ch:FindFirstChild("Left Leg") or ch:FindFirstChild("Right Leg")
-            or ch:FindFirstChild("LeftUpperLeg") or ch:FindFirstChild("RightUpperLeg")
-    end)
+    local torso = findAnyChild(ch, TORSO_NAMES)
+    local leg = findAnyChild(ch, LEG_NAMES)
     local torsoPos, legPos = nil, nil
-    if torso ~= nil then pcall(function() torsoPos = torso.Position end) end
-    if leg ~= nil then pcall(function() legPos = leg.Position end) end
+    if torso ~= nil then
+        local okT, tp = pcall(propGet, torso, "Position")
+        if okT then torsoPos = tp end
+    end
+    if leg ~= nil then
+        local okL, lp = pcall(propGet, leg, "Position")
+        if okL then legPos = lp end
+    end
     rec.pos = pos
     rec.hp = hp
     rec.maxHp = maxHp
@@ -779,13 +852,18 @@ local function collectTargets(camPos, frame)
     pcall(function() myChar = LP.Character end)
     if myChar ~= nil then S.myChar = myChar end
     myChar = S.myChar
+    local recs = S.recs
+    if recs == nil then recs = {}; S.recs = recs end
     for i = 1, #S.players do
         local p = S.players[i]
         local ch = nil
-        pcall(function() ch = p.Character end)
+        local okC, cv = pcall(propGet, p, "Character")
+        if okC then ch = cv end
         if ch ~= nil and ch ~= myChar then
             if not isAlly(p, ch) then
-                local okS, rec = pcall(scanChar, ch, p, camPos)
+                local slot = recs[p]
+                if slot == nil then slot = {}; recs[p] = slot end
+                local okS, rec = pcall(scanChar, ch, p, camPos, slot)
                 if okS and rec ~= nil then
                     n = n + 1
                     tbuf[n] = rec
@@ -883,23 +961,30 @@ end
 local function getWeaponFrame(cam, now)
     local root = weapon.root
     local alive = false
-    if root ~= nil then pcall(function() alive = root.Parent ~= nil end) end
+    if root ~= nil then
+        local ok, v = pcall(propGet, root, "Parent")
+        alive = ok and v ~= nil
+    end
     local model = weapon.model
     local mAlive = false
-    if model ~= nil then pcall(function() mAlive = model.Parent ~= nil end) end
-    if model == nil or not mAlive or root == nil or not alive or (now - weapon.builtAt) > 0.5 then
+    if model ~= nil then
+        local ok, v = pcall(propGet, model, "Parent")
+        mAlive = ok and v ~= nil
+    end
+    if model == nil or not mAlive or root == nil or not alive then
+        -- rebuild only when the viewmodel is gone; throttle retries while unarmed
+        if model == nil and weapon.builtAt > 0 and (now - weapon.builtAt) < 0.5 then return nil end
         rebuildWeaponCache(cam)
         root = weapon.root
         if root == nil then return nil end
     end
-    local okCf, cf = pcall(function() return root.CFrame end)
+    local okCf, cf = pcall(propGet, root, "CFrame")
     if not okCf or cf == nil then return nil end
     local origin = cf.Position
     if weapon.muzzle ~= nil then
-        local mAlive = false
-        pcall(function() mAlive = weapon.muzzle.Parent ~= nil end)
-        if mAlive then
-            local okM, mp = pcall(function() return weapon.muzzle.Position end)
+        local okPar, par = pcall(propGet, weapon.muzzle, "Parent")
+        if okPar and par ~= nil then
+            local okM, mp = pcall(propGet, weapon.muzzle, "Position")
             if okM and mp ~= nil then origin = mp end
         end
     end
@@ -1046,65 +1131,76 @@ end
 -- Adaptive gain tuned for recoil-heavy weapons, with a settle region:
 -- pull hard when the error is large, stop growing and bleed back to base once
 -- the target is centered so it does not hunt left/right around the point.
-local GAIN_MIN = 0.20
-local GAIN_MAX = 8.0
+local GAIN_REL_CAP = 3.5
 local GAIN_KICK = 1.22
 local GAIN_ATTACK = 1.06
 local GAIN_DECAY = 0.55
 local GAIN_SETTLE_ERR = 6.0
 
-local function adaptAxis(gain, sent, err, prevErr, base)
+local AIM_REF_HZ = 60
+
+local function adaptAxis(gain, sent, err, prevErr, base, k)
     local aerr = math_abs(err)
     local aperr = math_abs(prevErr)
+    local cap = base * GAIN_REL_CAP
+    if gain > cap then gain = cap end
     if sent == 0 then return gain end
     if aerr < GAIN_SETTLE_ERR and aperr < GAIN_SETTLE_ERR then
-        if gain > base then return math_max(base, gain * 0.88) end
+        if gain > base then return math_max(base, gain * (0.82 ^ k)) end
         return gain
     end
     if prevErr * err < 0 then
-        return math_max(GAIN_MIN, gain * GAIN_DECAY)
+        return math_max(base, gain * (GAIN_DECAY ^ k))
     end
     if aerr <= 2 then return gain end
     if aperr > 6 and aerr > aperr * 1.15 and aerr > 8 then
-        return math_min(GAIN_MAX, gain * GAIN_KICK)
+        return math_min(cap, gain * (GAIN_KICK ^ k))
     elseif aperr > 8 and aerr < aperr * 0.62 and aerr > 3 then
-        return math_min(GAIN_MAX, gain * GAIN_ATTACK)
+        return math_min(cap, gain * (GAIN_ATTACK ^ k))
     end
     return gain
 end
 
-local function adaptGain(dx, dy)
+local function adaptGain(dx, dy, k)
     if not aim.hasLast then return end
     local base = CFG.aimSens or 0.40
-    aim.gx = adaptAxis(aim.gx, aim.sentX, dx, aim.lastDx, base)
-    aim.gy = adaptAxis(aim.gy, aim.sentY, dy, aim.lastDy, base)
+    aim.gx = adaptAxis(aim.gx, aim.sentX, dx, aim.lastDx, base, k)
+    aim.gy = adaptAxis(aim.gy, aim.sentY, dy, aim.lastDy, base, k)
 end
 
-local function sendAimDelta(dx, dy)
-    adaptGain(dx, dy)
+local function sendAimDelta(dx, dy, dt)
+    -- time-normalize to a 60 Hz reference: twice the script rate moves half per
+    -- tick, so sensitivity and convergence feel identical at 30, 60 or 360 Hz.
+    local k = (dt or (1 / AIM_REF_HZ)) * AIM_REF_HZ
+    if k < 0.05 then k = 0.05 elseif k > 3 then k = 3 end
+    adaptGain(dx, dy, k)
     -- error-proportional boost: recoil kicks the point far off, snap back hard;
     -- near the target the boost fades to 1 so it stays steady instead of jittering.
     local err = math_sqrt(dx * dx + dy * dy)
-    if err < 0.75 then return end
+    if err < 1.0 then return end
     local boost = 1
     if err > 48 then boost = 1.30
     elseif err > 20 then boost = 1.15 end
-    local mx = dx * aim.gx * boost
-    local my = dy * aim.gy * boost
+    local mx = dx * aim.gx * boost * k
+    local my = dy * aim.gy * boost * k
     local len = math_sqrt(mx * mx + my * my)
-    -- never overshoot the target in a single step: cap progress at 80% of the
-    -- remaining error. This is what stops the hunting once centered.
-    local cap = err * 0.80
+    -- never overshoot the target in a single step: soft landing near center.
+    -- Fractions are per 60 Hz frame, converted to this tick's dt so the
+    -- remaining-error decay is the same regardless of tick rate.
+    local frac
+    if err < 14 then frac = 1 - (0.45 ^ k) else frac = 1 - (0.20 ^ k) end
+    local cap = err * frac
     if err > 0.001 and len > cap then
-        local k = cap / len
-        mx = mx * k
-        my = my * k
+        local scale = cap / len
+        mx = mx * scale
+        my = my * scale
         len = cap
     end
-    if len > AIM_MAX_STEP then
-        local k = AIM_MAX_STEP / len
-        mx = mx * k
-        my = my * k
+    local maxStep = AIM_MAX_STEP * k
+    if len > maxStep then
+        local scale = maxStep / len
+        mx = mx * scale
+        my = my * scale
     end
     aim.remX = aim.remX + mx
     aim.remY = aim.remY + my
@@ -1171,7 +1267,7 @@ local function runAimbot(cx, cy, wf)
     S.locked = best.t.player.Name
     aim.locked = true
     if best.dx ~= 0 or best.dy ~= 0 then
-        sendAimDelta(best.dx, best.dy)
+        sendAimDelta(best.dx, best.dy, dt)
     end
 end
 
@@ -1196,6 +1292,10 @@ local function tick()
     local cx, cy = vw * 0.5, vh * 0.5
 
     refreshPlayers()
+    if S.pruneAt == nil or (now - S.pruneAt) >= 1.0 then
+        S.pruneAt = now
+        pruneGonePlayers()
+    end
 
     updateCamRight(cam, now)
 
@@ -1228,39 +1328,30 @@ local function staleGen()
     return (_G.__TTK_ASSIST_GEN or 0) ~= genToken
 end
 
-local RunService = game:GetService("RunService")
 local conns = {}
-local conn = nil
 local stopAll
 local disposed = false
-do
-    local ok, c = pcall(function()
-        return RunService.RenderStepped:Connect(function()
-            if S.stop then return end
-            if staleGen() then
-                S.stop = true
-                return
-            end
-            local okT, err = pcall(tick)
-            if not okT and not S._errLogged then
-                S._errLogged = true
-                log("tick error: " .. tostring(err))
-            end
-        end)
-    end)
-    if ok then conn = c end
-end
-if conn ~= nil then
-    conns[#conns + 1] = conn
-else
-    task.spawn(function()
-        while not S.stop do
-            if staleGen() then stopAll() break end
-            task.wait(0.016)
-            pcall(tick)
+-- Paced loop instead of RenderStepped: an unthrottled client (4k+ fps) fires
+-- RenderStepped thousands of times per second and every callback is a Lua/VM
+-- round-trip. A timer-paced task only wakes the script updateHz times per
+-- second, so the client keeps its frame rate while the script stays responsive.
+task.spawn(function()
+    while not S.stop do
+        if staleGen() then stopAll() break end
+        local hz = CFG.updateHz or 60
+        if hz < 15 then hz = 15 elseif hz > 360 then hz = 360 end
+        local t0 = os_clock()
+        local okT, err = pcall(tick)
+        if not okT and not S._errLogged then
+            S._errLogged = true
+            log("tick error: " .. tostring(err))
         end
-    end)
-end
+        local spent = os_clock() - t0
+        local wait = (1.0 / hz) - spent
+        if wait < 0 then wait = 0 end
+        task.wait(wait)
+    end
+end)
 
 local function pushLog(msg)
     print("[TTK] " .. tostring(msg))
@@ -1415,6 +1506,7 @@ local function refreshUi()
             regInt(secEsp, "ttk_range", "ESP range", 100, 2500, "espRange")
             regInt(secEsp, "ttk_max", "Max targets", 1, 64, "espMaxTargets")
             regInt(secEsp, "ttk_thick", "Thickness", 1, 5, "espThickness")
+            regInt(secEsp, "ttk_hz", "Script update rate (Hz)", 15, 360, "updateHz")
             regColor(secEsp, "ttk_col_enemy", "Enemy color", "enemy")
             regColor(secEsp, "ttk_col_target", "Target color", "target")
             regColor(secEsp, "ttk_col_line", "Line color", "line")
@@ -1460,8 +1552,10 @@ stopAll = function()
     end
     for i = 1, #conns do pcall(function() conns[i]:Disconnect() end) end
     conns = {}
-    for i = 1, #drawObjs do removeDraw(drawObjs[i]) end
+    local all = {}
+    for o in pairs(drawObjs) do all[#all + 1] = o end
     drawObjs = {}
+    for i = 1, #all do removeDraw(all[i]) end
     S.cfgDirty = false
     saveConfig()
     print("[TTK] stopped")
