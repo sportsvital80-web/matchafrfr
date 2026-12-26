@@ -1,6 +1,7 @@
 -- ============================================================================
 --  TTK Assist - ratman4080
 --  game: TTK Testing (place 120189115846709 / universe 10090256806)
+--  Drawing + WorldToScreen + mousemoverel only. No Instance/UDim2/Enum.
 --  Config: persisted to workspace (ttk_assist_config.lua) and pushed into UI.
 -- ============================================================================
 
@@ -1464,7 +1465,21 @@ task.spawn(function()
             lastTeam = now
             pcall(refreshMyTeam)
         end
-        if S.captureKey ~= nil then
+        if S.aimKeyWidget ~= nil then
+            pcall(function()
+                local w = S.aimKeyWidget
+                if type(w.GetKey) == "function" then
+                    local k = w:GetKey()
+                    if type(k) == "number" then
+                        k = math_floor(k + 0.5)
+                        if k >= 1 and k <= 255 and k ~= CFG.aimKeyCode then
+                            CFG.aimKeyCode = k
+                            S.cfgDirty = true
+                        end
+                    end
+                end
+            end)
+        elseif S.captureKey ~= nil then
             local cap = S.captureKey
             local vk = firstKeyDown()
             if not cap.armed then
@@ -1602,9 +1617,15 @@ local function refreshUi()
             end)
             regInt(secAim, "ttk_fov", "FOV (px)", 20, 600, "aimFov")
             regFloat(secAim, "ttk_sens", "Sensitivity", 0.10, 4.00, "aimSens", "%.2f")
-            -- click, then press any key/mouse button to bind it
+            -- native Matcha keybind pill in its own section: click it, press any key
+            local secKey = tab:Section("Aim key", "Left")
             pcall(function()
-                secAim:Button("Aim key: " .. vkName(CFG.aimKeyCode or 0x02) .. " (click to change)", beginKeyCapture)
+                local kb = secKey:Keybind("ttk_aimkey", CFG.aimKeyCode or 0x02, "hold")
+                if kb ~= nil then
+                    S.aimKeyWidget = kb
+                else
+                    secKey:Button("Click to bind", beginKeyCapture)
+                end
             end)
 
             local secEsp = tab:Section("ESP", "Right")
@@ -1641,6 +1662,13 @@ local function refreshUi()
                 local w = widgets[i]
                 pcall(MatchaUI.SetValue, w.id, CFG[w.key])
             end
+            if S.aimKeyWidget ~= nil then
+                pcall(function()
+                    if type(S.aimKeyWidget.SetKey) == "function" then
+                        S.aimKeyWidget:SetKey(CFG.aimKeyCode or 0x02)
+                    end
+                end)
+            end
         end
         task.defer(pushValues)
         task.spawn(function()
@@ -1670,6 +1698,7 @@ stopAll = function()
     drawObjs = {}
     for i = 1, #all do removeDraw(all[i]) end
     S.captureKey = nil
+    S.aimKeyWidget = nil
     S.cfgDirty = false
     saveConfig()
     print("[TTK] stopped")
