@@ -1,7 +1,6 @@
 -- ============================================================================
 --  TTK Assist - ratman4080
 --  game: TTK Testing (place 120189115846709 / universe 10090256806)
---  Drawing + WorldToScreen + mousemoverel only. No Instance/UDim2/Enum.
 --  Config: persisted to workspace (ttk_assist_config.lua) and pushed into UI.
 -- ============================================================================
 
@@ -22,6 +21,7 @@ local notifyFn      = (type(notify) == "function" and notify) or grab("notify")
 local isKeyFn       = (type(iskeypressed) == "function" and iskeypressed) or grab("iskeypressed")
 local moveRelFn     = (type(mousemoverel) == "function" and mousemoverel) or grab("mousemoverel")
 local isMouse2Fn    = (type(ismouse2pressed) == "function" and ismouse2pressed) or grab("ismouse2pressed")
+local isMouse1Fn    = (type(ismouse1pressed) == "function" and ismouse1pressed) or grab("ismouse1pressed")
 local Color3        = (type(Color3) == "table" and Color3) or grab("Color3")
 local Vector2       = (type(Vector2) == "table" and Vector2) or grab("Vector2")
 local Vector3       = (type(Vector3) == "table" and Vector3) or grab("Vector3")
@@ -89,7 +89,8 @@ local CFG = {
     espRange      = 600,
     espMaxTargets = 24,
     espThickness  = 1,
-    updateHz      = 60,
+    updateHz      = 240,
+    aimKeyCode    = 0x02,   -- Windows VK code of the hold-to-aim key (0x02 = RMB)
 }
 
 local AIM_PARTS = { "Head", "Chest", "Torso", "Legs" }
@@ -104,7 +105,7 @@ local PAL = {
 }
 
 local CONFIG_FILE = "ttk_assist_config.lua"
-local INT_KEYS = { "aimPart", "aimFov", "espRange", "espMaxTargets", "espThickness", "updateHz" }
+local INT_KEYS = { "aimPart", "aimFov", "espRange", "espMaxTargets", "espThickness", "updateHz", "aimKeyCode" }
 local LEGACY_PARTS = { Cabeza = 0, Head = 0, Pecho = 1, Chest = 1, Torso = 2, Piernas = 3, Legs = 3 }
 
 local function clamp255(v)
@@ -126,7 +127,8 @@ local function normalizeConfig()
     CFG.espRange = math_max(100, math_min(2500, CFG.espRange or 600))
     CFG.espMaxTargets = math_max(1, math_min(64, CFG.espMaxTargets or 24))
     CFG.espThickness = math_max(1, math_min(5, CFG.espThickness or 1))
-    CFG.updateHz = math_max(15, math_min(360, CFG.updateHz or 60))
+    CFG.updateHz = math_max(15, math_min(1000, CFG.updateHz or 240))
+    CFG.aimKeyCode = math_max(1, math_min(255, CFG.aimKeyCode or 0x02))
 end
 
 local function applyLoaded(data)
@@ -1022,7 +1024,11 @@ local aim = {
     gy = 0.40,
     locked = false,
     lastNow = 0,
+    slowUntil = nil,
 }
+
+local AIM_LOW_SENS = 0.10   -- slider minimum: sensitivity forced on fresh lock
+local AIM_LOCK_SLOW = 0.5   -- seconds held at that minimum
 
 local OFF_CHEST_UP    = V3new(0, 0.75, 0)
 local OFF_CHEST_DOWN  = V3new(0, -0.8, 0)
@@ -1036,15 +1042,21 @@ local function aimReset()
     aim.sentX, aim.sentY = 0, 0
     aim.hasLast = false
     aim.locked = false
+    aim.slowUntil = nil
 end
 
 local function aimHeld()
-    if type(isMouse2Fn) == "function" then
+    local key = CFG.aimKeyCode or 0x02
+    if key == 0x02 and type(isMouse2Fn) == "function" then
         local ok, v = pcall(isMouse2Fn)
-        return ok and v == true
+        if ok then return v == true end
+    end
+    if key == 0x01 and type(isMouse1Fn) == "function" then
+        local ok, v = pcall(isMouse1Fn)
+        if ok then return v == true end
     end
     if type(isKeyFn) == "function" then
-        local ok, v = pcall(isKeyFn, 0x02)
+        local ok, v = pcall(isKeyFn, key)
         return ok and v == true
     end
     return false
@@ -1162,8 +1174,20 @@ local function adaptAxis(gain, sent, err, prevErr, base, k)
 end
 
 local function adaptGain(dx, dy, k)
-    if not aim.hasLast then return end
     local base = CFG.aimSens or 0.40
+    local su = aim.slowUntil
+    if su ~= nil then
+        if os_clock() < su then
+            -- fresh lock: hold sensitivity at the slider minimum
+            base = math_min(base, AIM_LOW_SENS)
+        else
+            -- 0.5s elapsed: drop the brake and jump back to user sensitivity
+            aim.slowUntil = nil
+            if aim.gx < base then aim.gx = base end
+            if aim.gy < base then aim.gy = base end
+        end
+    end
+    if not aim.hasLast then return end
     aim.gx = adaptAxis(aim.gx, aim.sentX, dx, aim.lastDx, base, k)
     aim.gy = adaptAxis(aim.gy, aim.sentY, dy, aim.lastDy, base, k)
 end
@@ -1261,8 +1285,11 @@ local function runAimbot(cx, cy, wf)
         aim.lastDx, aim.lastDy = 0, 0
         aim.sentX, aim.sentY = 0, 0
         aim.hasLast = false
-        aim.gx = CFG.aimSens or 0.40
-        aim.gy = CFG.aimSens or 0.40
+        -- fresh target: brake to minimum sensitivity for 0.5s, then release
+        aim.slowUntil = now + AIM_LOCK_SLOW
+        local low = math_min(CFG.aimSens or 0.40, AIM_LOW_SENS)
+        aim.gx = low
+        aim.gy = low
     end
     S.locked = best.t.player.Name
     aim.locked = true
@@ -1338,8 +1365,8 @@ local disposed = false
 task.spawn(function()
     while not S.stop do
         if staleGen() then stopAll() break end
-        local hz = CFG.updateHz or 60
-        if hz < 15 then hz = 15 elseif hz > 360 then hz = 360 end
+        local hz = CFG.updateHz or 240
+        if hz < 15 then hz = 15 elseif hz > 1000 then hz = 1000 end
         local t0 = os_clock()
         local okT, err = pcall(tick)
         if not okT and not S._errLogged then
@@ -1357,6 +1384,70 @@ local function pushLog(msg)
     print("[TTK] " .. tostring(msg))
 end
 
+-- ===== aim key capture ======================================================
+
+local VK_NAMES = {
+    [0x01] = "LMB", [0x02] = "RMB", [0x04] = "MMB", [0x05] = "X1", [0x06] = "X2",
+    [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift",
+    [0x11] = "Ctrl", [0x12] = "Alt", [0x13] = "Pause", [0x14] = "CapsLock",
+    [0x1B] = "Esc", [0x20] = "Space", [0x21] = "PgUp", [0x22] = "PgDn",
+    [0x23] = "End", [0x24] = "Home", [0x25] = "Left", [0x26] = "Up",
+    [0x27] = "Right", [0x28] = "Down", [0x2D] = "Insert", [0x2E] = "Delete",
+}
+for i = 0x30, 0x39 do VK_NAMES[i] = string.char(i) end
+for i = 0x41, 0x5A do VK_NAMES[i] = string.char(i) end
+for i = 0x70, 0x7B do VK_NAMES[i] = "F" .. tostring(i - 0x70 + 1) end
+for i = 0x60, 0x69 do VK_NAMES[i] = "Num" .. tostring(i - 0x60) end
+for _, v in ipairs({ 0x0E, 0x0F, 0x1C, 0x1D, 0x2C, 0x2F, 0x5B, 0x5C, 0x90, 0x91 }) do
+    VK_NAMES[v] = "VK" .. string_fmt("%02X", v)
+end
+
+local KEY_SCAN = { 0x01, 0x02, 0x04, 0x05, 0x06 }
+do
+    local seen = { [0x01] = true, [0x02] = true, [0x04] = true, [0x05] = true, [0x06] = true }
+    local function add(v)
+        if not seen[v] then seen[v] = true; KEY_SCAN[#KEY_SCAN + 1] = v end
+    end
+    for i = 0x30, 0x39 do add(i) end
+    for i = 0x41, 0x5A do add(i) end
+    for i = 0x70, 0x7B do add(i) end
+    for i = 0x60, 0x69 do add(i) end
+    for _, v in ipairs({ 0x08, 0x09, 0x0D, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1B, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E }) do add(v) end
+end
+
+local function vkName(vk)
+    return VK_NAMES[vk] or ("VK" .. string_fmt("%02X", vk or 0))
+end
+
+local function keyIsDown(vk)
+    if vk == 0x02 and type(isMouse2Fn) == "function" then
+        local ok, v = pcall(isMouse2Fn)
+        if ok then return v == true end
+    end
+    if vk == 0x01 and type(isMouse1Fn) == "function" then
+        local ok, v = pcall(isMouse1Fn)
+        if ok then return v == true end
+    end
+    if type(isKeyFn) == "function" then
+        local ok, v = pcall(isKeyFn, vk)
+        return ok and v == true
+    end
+    return false
+end
+
+local function firstKeyDown()
+    for i = 1, #KEY_SCAN do
+        local vk = KEY_SCAN[i]
+        if keyIsDown(vk) then return vk end
+    end
+    return nil
+end
+
+local function beginKeyCapture()
+    S.captureKey = { t = os_clock(), armed = false }
+    log("aim key: press the key you want")
+end
+
 -- ===== team / config thread =================================================
 
 task.spawn(function()
@@ -1367,11 +1458,27 @@ task.spawn(function()
             stopAll()
             break
         end
-        task.wait(0.25)
+        task.wait(0.03)
         local now = os_clock()
         if (now - lastTeam) >= 1.0 then
             lastTeam = now
             pcall(refreshMyTeam)
+        end
+        if S.captureKey ~= nil then
+            local cap = S.captureKey
+            local vk = firstKeyDown()
+            if not cap.armed then
+                if vk == nil then cap.armed = true end
+            elseif vk ~= nil then
+                CFG.aimKeyCode = vk
+                S.captureKey = nil
+                S.cfgDirty = true
+                log("aim key: " .. vkName(vk))
+            end
+            if S.captureKey ~= nil and (now - cap.t) > 6 then
+                S.captureKey = nil
+                log("aim key: cancelled")
+            end
         end
         if S.cfgDirty and (now - lastSave) >= 0.4 then
             lastSave = now
@@ -1495,6 +1602,10 @@ local function refreshUi()
             end)
             regInt(secAim, "ttk_fov", "FOV (px)", 20, 600, "aimFov")
             regFloat(secAim, "ttk_sens", "Sensitivity", 0.10, 4.00, "aimSens", "%.2f")
+            -- click, then press any key/mouse button to bind it
+            pcall(function()
+                secAim:Button("Aim key: " .. vkName(CFG.aimKeyCode or 0x02) .. " (click to change)", beginKeyCapture)
+            end)
 
             local secEsp = tab:Section("ESP", "Right")
             regToggle(secEsp, "ttk_esp", "ESP", "esp")
@@ -1506,11 +1617,13 @@ local function refreshUi()
             regInt(secEsp, "ttk_range", "ESP range", 100, 2500, "espRange")
             regInt(secEsp, "ttk_max", "Max targets", 1, 64, "espMaxTargets")
             regInt(secEsp, "ttk_thick", "Thickness", 1, 5, "espThickness")
-            regInt(secEsp, "ttk_hz", "Script update rate (Hz)", 15, 360, "updateHz")
-            regColor(secEsp, "ttk_col_enemy", "Enemy color", "enemy")
-            regColor(secEsp, "ttk_col_target", "Target color", "target")
-            regColor(secEsp, "ttk_col_line", "Line color", "line")
-            regColor(secEsp, "ttk_col_fov", "FOV color", "fov")
+            regInt(secEsp, "ttk_hz", "Script update rate (Hz)", 15, 1000, "updateHz")
+
+            local secColors = tab:Section("Colors", "Right")
+            regColor(secColors, "ttk_col_enemy", "Enemy color", "enemy")
+            regColor(secColors, "ttk_col_target", "Target color", "target")
+            regColor(secColors, "ttk_col_line", "Line color", "line")
+            regColor(secColors, "ttk_col_fov", "FOV color", "fov")
 
             local secTeam = tab:Section("Team", "Left")
             pcall(function() secTeam:Button("Ally: next player", cycleAlly) end)
@@ -1556,6 +1669,7 @@ stopAll = function()
     for o in pairs(drawObjs) do all[#all + 1] = o end
     drawObjs = {}
     for i = 1, #all do removeDraw(all[i]) end
+    S.captureKey = nil
     S.cfgDirty = false
     saveConfig()
     print("[TTK] stopped")
