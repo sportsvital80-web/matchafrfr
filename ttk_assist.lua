@@ -34,6 +34,9 @@ local writeFileFn   = grab("writefile")
 local loadstringFn  = (type(loadstring) == "function" and loadstring) or grab("loadstring")
 local Players       = game:GetService("Players")
 local LP            = Players.LocalPlayer
+local RunService    = nil
+pcall(function() RunService = game:GetService("RunService") end)
+if not RunService then RunService = grab("RunService") end
 
 local math_floor   = math.floor
 local math_abs     = math.abs
@@ -454,10 +457,24 @@ local NAME_SIZE = 12
 
 local function applyEntryColors(e)
     local main = e._locked and palColor("target") or palColor("enemy")
-    if e.box then e.box.Color = main end
+    if e.corners then
+        for i = 1, #e.corners do
+            local ln = e.corners[i]
+            if ln then ln.Color = main end
+        end
+    end
     if e.hp then e.hp.Color = palColor("hp") end
     if e.line then e.line.Color = palColor("line") end
     if e.label then e.label.Color = palColor("name") end
+end
+
+local function newCornerLine()
+    local ln = newDraw("Line")
+    if ln == nil then return nil end
+    ln.Thickness = CFG.espThickness or 1
+    ln.Color = palColor("enemy")
+    ln.Visible = false
+    return ln
 end
 
 local function ensureEntry(p)
@@ -466,19 +483,17 @@ local function ensureEntry(p)
     e = {
         visible = false, boxVis = false, lineVis = false, labelVis = false, hpVis = false,
         _locked = false, _col = -1,
-        _bx = -1, _by = -1, _bw = -1, _bh = -1,
+        _bx = -1, _by = -1, _bw = -1, _bh = -1, _cl = -1,
         _txt = "", _lx = -1, _ly = -1, _baseX = -1, _baseY = -1, _lx2 = -1, _ly2 = -1,
         _hx = -1, _hy = -1, _hh = -1,
     }
-    e.box = newDraw("Square")
+    -- 8 segments: TL-h, TL-v, TR-h, TR-v, BL-h, BL-v, BR-h, BR-v
+    e.corners = {}
+    for i = 1, 8 do
+        e.corners[i] = newCornerLine()
+    end
     e.line = newDraw("Line")
     e.label = newDraw("Text")
-    if e.box then
-        e.box.Filled = false
-        e.box.Thickness = CFG.espThickness or 1
-        e.box.Color = palColor("enemy")
-        e.box.Visible = false
-    end
     if e.line then
         e.line.Thickness = CFG.espThickness or 1
         e.line.Color = palColor("line")
@@ -509,9 +524,27 @@ local function ensureHpBar(e)
     return bar
 end
 
+local function setCornerSeg(ln, x1, y1, x2, y2, thickness, show)
+    if ln == nil then return end
+    if thickness ~= nil and ln.Thickness ~= thickness then ln.Thickness = thickness end
+    if show then
+        ln.From = V2new(x1, y1)
+        ln.To = V2new(x2, y2)
+        if not ln.Visible then ln.Visible = true end
+    elseif ln.Visible then
+        ln.Visible = false
+    end
+end
+
 local function hideEntry(e)
     if e == nil then return end
-    if e.box and e.boxVis then e.box.Visible = false; e.boxVis = false end
+    if e.corners and e.boxVis then
+        for i = 1, #e.corners do
+            local ln = e.corners[i]
+            if ln and ln.Visible then ln.Visible = false end
+        end
+        e.boxVis = false
+    end
     if e.line and e.lineVis then e.line.Visible = false; e.lineVis = false end
     if e.label and e.labelVis then e.label.Visible = false; e.labelVis = false end
     if e.hp and e.hpVis then e.hp.Visible = false; e.hpVis = false end
@@ -520,7 +553,10 @@ end
 
 local function destroyEntry(e)
     if e == nil then return end
-    removeDraw(e.box)
+    if e.corners then
+        for i = 1, #e.corners do removeDraw(e.corners[i]) end
+        e.corners = nil
+    end
     removeDraw(e.line)
     removeDraw(e.label)
     removeDraw(e.hp)
@@ -637,20 +673,37 @@ local function updateEsp(vw, vh)
                 applyEntryColors(e)
                 e._col = colorGen
             end
-            if e.box then
+            if e.corners then
                 if CFG.espBox then
-                    if e.box.Thickness ~= thickness then e.box.Thickness = thickness end
-                    if e._bx ~= bx or e._by ~= by then
-                        e.box.Position = V2new(bx, by)
-                        e._bx, e._by = bx, by
+                    local cl = math_max(4, math_min(math_floor(math_min(bw, bh) * 0.28 + 0.5), 22))
+                    local need = (e._bx ~= bx or e._by ~= by or e._bw ~= bw or e._bh ~= bh or e._cl ~= cl)
+                    if need or not e.boxVis then
+                        e._bx, e._by, e._bw, e._bh, e._cl = bx, by, bw, bh, cl
+                        local c = e.corners
+                        -- TL
+                        setCornerSeg(c[1], bx, by, bx + cl, by, thickness, true)
+                        setCornerSeg(c[2], bx, by, bx, by + cl, thickness, true)
+                        -- TR
+                        setCornerSeg(c[3], bx + bw, by, bx + bw - cl, by, thickness, true)
+                        setCornerSeg(c[4], bx + bw, by, bx + bw, by + cl, thickness, true)
+                        -- BL
+                        setCornerSeg(c[5], bx, by + bh, bx + cl, by + bh, thickness, true)
+                        setCornerSeg(c[6], bx, by + bh, bx, by + bh - cl, thickness, true)
+                        -- BR
+                        setCornerSeg(c[7], bx + bw, by + bh, bx + bw - cl, by + bh, thickness, true)
+                        setCornerSeg(c[8], bx + bw, by + bh, bx + bw, by + bh - cl, thickness, true)
+                        e.boxVis = true
+                    elseif thickness then
+                        for i = 1, 8 do
+                            local ln = e.corners[i]
+                            if ln and ln.Thickness ~= thickness then ln.Thickness = thickness end
+                        end
                     end
-                    if e._bw ~= bw or e._bh ~= bh then
-                        e.box.Size = V2new(bw, bh)
-                        e._bw, e._bh = bw, bh
-                    end
-                    if not e.boxVis then e.box.Visible = true; e.boxVis = true end
                 elseif e.boxVis then
-                    e.box.Visible = false
+                    for i = 1, 8 do
+                        local ln = e.corners[i]
+                        if ln and ln.Visible then ln.Visible = false end
+                    end
                     e.boxVis = false
                 end
             end
@@ -999,8 +1052,7 @@ local function getWeaponFrame(cam, now)
 end
 
 local function updateCamRight(cam, now)
-    if S.camRightAt ~= nil and (now - S.camRightAt) < 1.0 then return end
-    S.camRightAt = now
+    -- always refresh: stale right-vector makes boxes lag/warp when turning
     local right = nil
     pcall(function()
         local cf = cam.CFrame
@@ -1028,8 +1080,8 @@ local aim = {
     slowUntil = nil,
 }
 
-local AIM_LOW_SENS = 0.08   -- slider minimum: sensitivity forced on fresh lock
-local AIM_LOCK_SLOW = 0.8   -- seconds held at that minimum
+local AIM_LOW_SENS = 0.08   -- forced low gain on fresh lock (softer entry)
+local AIM_LOCK_SLOW = 0.35  -- seconds held at low gain before releasing to user sens
 
 local OFF_CHEST_UP    = V3new(0, 0.75, 0)
 local OFF_CHEST_DOWN  = V3new(0, -0.8, 0)
@@ -1150,7 +1202,7 @@ local GAIN_ATTACK = 1.06
 local GAIN_DECAY = 0.55
 local GAIN_SETTLE_ERR = 6.0
 
-local AIM_REF_HZ = 60
+local AIM_REF_HZ = 120
 
 local function adaptAxis(gain, sent, err, prevErr, base, k)
     local aerr = math_abs(err)
@@ -1199,21 +1251,41 @@ local function sendAimDelta(dx, dy, dt)
     local k = (dt or (1 / AIM_REF_HZ)) * AIM_REF_HZ
     if k < 0.05 then k = 0.05 elseif k > 3 then k = 3 end
     adaptGain(dx, dy, k)
-    -- error-proportional boost: recoil kicks the point far off, snap back hard;
-    -- near the target the boost fades to 1 so it stays steady instead of jittering.
     local err = math_sqrt(dx * dx + dy * dy)
     if err < 1.0 then return end
+
+    -- soft entry while slowUntil is active: no error boost, tighter per-tick
+    -- cap, and a ramp so the first frames don't yank the crosshair.
+    local soft = 1.0
+    local su = aim.slowUntil
+    if su ~= nil then
+        local remain = su - os_clock()
+        if remain > 0 then
+            -- ramp 0.25 → 1.0 over the slow window
+            soft = 0.25 + 0.75 * (1.0 - math_min(1.0, remain / AIM_LOCK_SLOW))
+        end
+    end
+
     local boost = 1
-    if err > 48 then boost = 1.30
-    elseif err > 20 then boost = 1.15 end
-    local mx = dx * aim.gx * boost * k
-    local my = dy * aim.gy * boost * k
+    if soft >= 0.99 then
+        if err > 48 then boost = 1.30
+        elseif err > 20 then boost = 1.15 end
+    end
+    local mx = dx * aim.gx * boost * k * soft
+    local my = dy * aim.gy * boost * k * soft
     local len = math_sqrt(mx * mx + my * my)
     -- never overshoot the target in a single step: soft landing near center.
     -- Fractions are per 60 Hz frame, converted to this tick's dt so the
     -- remaining-error decay is the same regardless of tick rate.
     local frac
-    if err < 14 then frac = 1 - (0.45 ^ k) else frac = 1 - (0.20 ^ k) end
+    if soft < 0.99 then
+        -- during lock-in: take a smaller bite of the error each tick
+        frac = 1 - (0.65 ^ k)
+    elseif err < 14 then
+        frac = 1 - (0.45 ^ k)
+    else
+        frac = 1 - (0.20 ^ k)
+    end
     local cap = err * frac
     if err > 0.001 and len > cap then
         local scale = cap / len
@@ -1221,7 +1293,7 @@ local function sendAimDelta(dx, dy, dt)
         my = my * scale
         len = cap
     end
-    local maxStep = AIM_MAX_STEP * k
+    local maxStep = AIM_MAX_STEP * k * soft
     if len > maxStep then
         local scale = maxStep / len
         mx = mx * scale
@@ -1359,10 +1431,9 @@ end
 local conns = {}
 local stopAll
 local disposed = false
--- Paced loop instead of RenderStepped: an unthrottled client (4k+ fps) fires
--- RenderStepped thousands of times per second and every callback is a Lua/VM
--- round-trip. A timer-paced task only wakes the script updateHz times per
--- second, so the client keeps its frame rate while the script stays responsive.
+-- Paced loop: only wakes updateHz times/sec so an unthrottled client (3k+ fps)
+-- does not pay a Lua round-trip every render frame. ESP smoothness comes from
+-- a high enough updateHz + always-fresh camRight, not from RenderStepped.
 task.spawn(function()
     while not S.stop do
         if staleGen() then stopAll() break end
