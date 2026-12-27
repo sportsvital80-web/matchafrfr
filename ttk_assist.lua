@@ -1,16 +1,83 @@
-local function grab(name)
-    local ok, v = pcall(function() return _ENV[name] end)
+-- ============================================================================
+--  TTK Assist - ratman4080
+--  game: TTK Testing (place 120189115846709 / universe 10090256806)
+--  Drawing + WorldToScreen + mousemoverel only. No Instance/UDim2/Enum.
+--  Config: persisted to workspace (ttk_assist_config.lua) and pushed into UI.
+-- ============================================================================
+
+-- Globals can live in the trimmed chunk env, _G, getgenv() or getrenv() depending
+-- on the Matcha build, so probe all of them (and tolerate userdata proxies).
+local function probeTable(tbl, name, seen)
+    if tbl == nil then return nil end
+    local tt = type(tbl)
+    if tt ~= "table" and tt ~= "userdata" then return nil end
+    if tt == "table" then
+        if seen[tbl] then return nil end
+        seen[tbl] = true
+    end
+    local ok, v = pcall(rawget, tbl, name)
     if ok and v ~= nil then return v end
-    ok, v = pcall(function() return getfenv(1)[name] end)
-    if ok and v ~= nil then return v end
-    ok, v = pcall(function() return _G[name] end)
+    ok, v = pcall(function() return tbl[name] end)
     if ok and v ~= nil then return v end
     return nil
 end
 
+local function grab(name)
+    local seen = {}
+    local ok, v = pcall(function() return _ENV[name] end)
+    if ok and v ~= nil then return v end
+    if type(getfenv) == "function" then
+        local okf, e = pcall(getfenv, 1)
+        if okf then
+            v = probeTable(e, name, seen)
+            if v ~= nil then return v end
+        end
+    end
+    v = probeTable(_G, name, seen)
+    if v ~= nil then return v end
+    if type(getgenv) == "function" then
+        local okg, gv = pcall(getgenv)
+        if okg then
+            v = probeTable(gv, name, seen)
+            if v ~= nil then return v end
+        end
+    end
+    if type(getrenv) == "function" then
+        local okr, rv = pcall(getrenv)
+        if okr then
+            v = probeTable(rv, name, seen)
+            if v ~= nil then return v end
+        end
+    end
+    if type(loadstring) == "function" then
+        local okl, fn = pcall(loadstring, "return " .. name)
+        if okl and type(fn) == "function" then
+            local ok2, r = pcall(fn)
+            if ok2 and r ~= nil then return r end
+        end
+    end
+    return nil
+end
+
+local function uiLookup()
+    local ok, v = pcall(function() return UI end)
+    if ok and v ~= nil then return v end
+    return grab("UI")
+end
+
+local function uiUsable(u)
+    if u == nil then return false end
+    local ok, f = pcall(function() return u.AddTab end)
+    return ok and type(f) == "function"
+end
+
 local Drawing       = (type(Drawing) == "table" and Drawing) or grab("Drawing")
 local WorldToScreen = (type(WorldToScreen) == "function" and WorldToScreen) or grab("WorldToScreen")
-local MatchaUI      = (type(UI) == "table" and UI) or grab("UI")
+local MatchaUI      = nil
+do
+    local u = uiLookup()
+    if uiUsable(u) then MatchaUI = u end
+end
 local notifyFn      = (type(notify) == "function" and notify) or grab("notify")
 local isKeyFn       = (type(iskeypressed) == "function" and iskeypressed) or grab("iskeypressed")
 local moveRelFn     = (type(mousemoverel) == "function" and mousemoverel) or grab("mousemoverel")
@@ -21,12 +88,19 @@ local Vector2       = (type(Vector2) == "table" and Vector2) or grab("Vector2")
 local Vector3       = (type(Vector3) == "table" and Vector3) or grab("Vector3")
 local task          = (type(task) == "table" and task) or grab("task")
 local workspace     = workspace or grab("workspace")
+if workspace == nil then
+    pcall(function() workspace = game:GetService("Workspace") end)
+end
 local isFileFn      = grab("isfile")
 local readFileFn    = grab("readfile")
 local writeFileFn   = grab("writefile")
 local loadstringFn  = (type(loadstring) == "function" and loadstring) or grab("loadstring")
+local gcStepFn      = (type(collectgarbage) == "function" and collectgarbage) or grab("collectgarbage")
 local Players       = game:GetService("Players")
 local LP            = Players.LocalPlayer
+local RunService    = nil
+pcall(function() RunService = game:GetService("RunService") end)
+if not RunService then RunService = grab("RunService") end
 
 local math_floor   = math.floor
 local math_abs     = math.abs
@@ -61,7 +135,17 @@ if not task then
 end
 
 -- kill the previous instance before rebuilding
-if type(_G.__TTK_DISPOSE) == "function" then pcall(_G.__TTK_DISPOSE) end
+do
+    local disposeFn = nil
+    pcall(function() disposeFn = _G.__TTK_DISPOSE end)
+    if type(disposeFn) ~= "function" and type(getgenv) == "function" then
+        pcall(function()
+            local gv = getgenv()
+            if type(gv) == "table" then disposeFn = gv.__TTK_DISPOSE end
+        end)
+    end
+    if type(disposeFn) == "function" then pcall(disposeFn) end
+end
 
 local V2new = Vector2.new
 local V3new = Vector3.new
@@ -346,6 +430,13 @@ local function findAnyChild(obj, names)
     end
     return nil
 end
+local function callGetChildren(obj) return obj:GetChildren() end
+local function callGetDescendants(obj) return obj:GetDescendants() end
+local function callGetAttributeTeam(obj) return obj:GetAttribute("Team") end
+local function callGetAttributes(obj) return obj:GetAttributes() end
+local function callGetKey(w) return w:GetKey() end
+local function callGetValue(ui, id) return ui.GetValue(id) end
+local function callTostring(v) return tostring(v) end
 
 -- ===== team / allies ========================================================
 
@@ -353,59 +444,56 @@ local function teamKey(v)
     if v == nil then return nil end
     local tv = type(v)
     if tv == "string" or tv == "number" or tv == "boolean" then return tostring(v) end
-    local s = nil
-    pcall(function() s = tostring(v) end)
-    return s
+    local ok, s = pcall(callTostring, v)
+    if ok then return s end
+    return nil
 end
 
 local function readTeamOf(inst)
     if inst == nil then return nil end
-    local v = nil
-    pcall(function() v = inst:GetAttribute("Team") end)
-    if v ~= nil then return v end
-    pcall(function()
-        local a = inst:GetAttributes()
-        if type(a) == "table" then
-            local direct = a.Team
-            if direct ~= nil then v = direct return end
-            for k, vv in pairs(a) do
-                if k == "Team" then v = vv break end
-            end
+    local okA, av = pcall(callGetAttributeTeam, inst)
+    if okA and av ~= nil then return av end
+    local okB, a = pcall(callGetAttributes, inst)
+    if okB and type(a) == "table" then
+        local direct = a.Team
+        if direct ~= nil then return direct end
+        for k, vv in pairs(a) do
+            if k == "Team" then return vv end
         end
-    end)
-    if v ~= nil then return v end
-    pcall(function() v = inst.Team end)
-    return v
+    end
+    local okC, tv = pcall(propGet, inst, "Team")
+    if okC then return tv end
+    return nil
 end
 
 local function refreshMyTeam()
     local t = readTeamOf(LP)
     if t == nil then
-        local ch = nil
-        pcall(function() ch = LP.Character end)
-        if ch ~= nil then t = readTeamOf(ch) end
+        local okC, ch = pcall(propGet, LP, "Character")
+        if okC and ch ~= nil then t = readTeamOf(ch) end
     end
     S.myTeam = teamKey(t)
     return S.myTeam
 end
 
-local function cachedTeam(p, ch)
+-- keyed by player name: object identity is not trusted, names are stable
+local function cachedTeam(key, p, ch)
     local now = os_clock()
-    local c = S.teamCache[p]
-    if c ~= nil and c.ch == ch and (now - c.at) < 1.0 then return c.key end
+    local c = S.teamCache[key]
+    if c ~= nil and (now - c.at) < 1.0 then return c.key end
     local v = teamKey(readTeamOf(p))
     if v == nil and ch ~= nil then v = teamKey(readTeamOf(ch)) end
-    S.teamCache[p] = { key = v, at = now, ch = ch }
+    if c == nil then c = {}; S.teamCache[key] = c end
+    c.key = v
+    c.at = now
+    c.ch = ch
     return v
 end
 
-local function isAlly(p, ch)
-    local name = nil
-    local okN, nv = pcall(propGet, p, "Name")
-    if okN then name = nv end
-    if name ~= nil and S.allyNames[tostring(name)] == true then return true end
+local function isAlly(p, ch, key)
+    if key ~= nil and S.allyNames[key] == true then return true end
     if CFG.teamFilter and S.myTeam ~= nil then
-        local tp = cachedTeam(p, ch)
+        local tp = cachedTeam(key, p, ch)
         if tp ~= nil and tp == S.myTeam then return true end
     end
     return false
@@ -422,20 +510,32 @@ local function refreshPlayers(force)
     local now = os_clock()
     if force or S._playersAt == nil or (now - S._playersAt) >= 0.75 then
         S._playersAt = now
-        local list = {}
-        local kids = nil
-        pcall(function() kids = Players:GetChildren() end)
-        if kids ~= nil then
+        local okK, kids = pcall(callGetChildren, Players)
+        if okK and kids ~= nil then
+            local list = {}
+            local names = {}
+            local set = {}
             for i = 1, #kids do
                 local p = kids[i]
-                if p ~= LP then list[#list + 1] = p end
+                if p ~= LP then
+                    local okN, nm = pcall(propGet, p, "Name")
+                    if okN and nm ~= nil then
+                        local key = tostring(nm)
+                        if not set[key] then
+                            set[key] = true
+                            list[#list + 1] = p
+                            names[#names + 1] = key
+                        end
+                    end
+                end
             end
             S.players = list
+            S.playerNameList = names
+            S.playerNames = set
         end
     end
-    local my = nil
-    pcall(function() my = LP.Character end)
-    if my ~= nil then S.myChar = my end
+    local okM, my = pcall(propGet, LP, "Character")
+    if okM and my ~= nil then S.myChar = my end
 end
 
 -- ===== ESP ==================================================================
@@ -447,31 +547,60 @@ local NAME_SIZE = 12
 
 local function applyEntryColors(e)
     local main = e._locked and palColor("target") or palColor("enemy")
-    if e.box then e.box.Color = main end
+    if e.corners then
+        for i = 1, #e.corners do
+            local ln = e.corners[i]
+            if ln then ln.Color = main end
+        end
+    end
     if e.hp then e.hp.Color = palColor("hp") end
     if e.line then e.line.Color = palColor("line") end
     if e.label then e.label.Color = palColor("name") end
 end
 
-local function ensureEntry(p)
-    local e = S.entries[p]
-    if e ~= nil then return e end
-    e = {
-        visible = false, boxVis = false, lineVis = false, labelVis = false, hpVis = false,
-        _locked = false, _col = -1,
-        _bx = -1, _by = -1, _bw = -1, _bh = -1,
-        _txt = "", _lx = -1, _ly = -1, _baseX = -1, _baseY = -1, _lx2 = -1, _ly2 = -1,
-        _hx = -1, _hy = -1, _hh = -1,
+local function newCornerLine()
+    local ln = newDraw("Line")
+    if ln == nil then return nil end
+    ln.Thickness = CFG.espThickness or 1
+    ln.Color = palColor("enemy")
+    ln.Visible = false
+    return ln
+end
+
+-- Entries (11 Drawing objects each) are pooled: a slot is created once and
+-- reused for the next target instead of being removed/recreated as players come
+-- and go.  That keeps the live Drawing count constant for the whole session.
+local entryPool = {}
+local ENTRY_POOL_MAX = 64
+
+local function resetEntry(e)
+    e.visible = false
+    e.boxVis = false
+    e.lineVis = false
+    e.labelVis = false
+    e.hpVis = false
+    e._locked = false
+    e._col = -1
+    e._bx, e._by, e._bw, e._bh, e._cl = -1, -1, -1, -1, -1
+    e._txt = ""
+    e._lx, e._ly = -1, -1
+    e._baseX, e._baseY = -1, -1
+    e._lx2, e._ly2 = -1, -1
+    e._hx, e._hy, e._hh = -1, -1, -1
+    e._ihp, e._idist, e._iname = -1, -1, nil
+    e.lastSeen = 0
+end
+
+local function createEntry()
+    local e = {
+        -- 8 segments: TL-h, TL-v, TR-h, TR-v, BL-h, BL-v, BR-h, BR-v
+        corners = {},
     }
-    e.box = newDraw("Square")
+    for i = 1, 8 do
+        e.corners[i] = newCornerLine()
+    end
     e.line = newDraw("Line")
     e.label = newDraw("Text")
-    if e.box then
-        e.box.Filled = false
-        e.box.Thickness = CFG.espThickness or 1
-        e.box.Color = palColor("enemy")
-        e.box.Visible = false
-    end
     if e.line then
         e.line.Thickness = CFG.espThickness or 1
         e.line.Color = palColor("line")
@@ -485,7 +614,22 @@ local function ensureEntry(p)
         e.label.Center = true
         e.label.Visible = false
     end
-    S.entries[p] = e
+    resetEntry(e)
+    return e
+end
+
+local function ensureEntry(name)
+    local e = S.entries[name]
+    if e ~= nil then return e end
+    local n = #entryPool
+    if n > 0 then
+        e = entryPool[n]
+        entryPool[n] = nil
+        resetEntry(e)
+    else
+        e = createEntry()
+    end
+    S.entries[name] = e
     return e
 end
 
@@ -502,9 +646,27 @@ local function ensureHpBar(e)
     return bar
 end
 
+local function setCornerSeg(ln, x1, y1, x2, y2, thickness, show)
+    if ln == nil then return end
+    if thickness ~= nil and ln.Thickness ~= thickness then ln.Thickness = thickness end
+    if show then
+        ln.From = V2new(x1, y1)
+        ln.To = V2new(x2, y2)
+        if not ln.Visible then ln.Visible = true end
+    elseif ln.Visible then
+        ln.Visible = false
+    end
+end
+
 local function hideEntry(e)
     if e == nil then return end
-    if e.box and e.boxVis then e.box.Visible = false; e.boxVis = false end
+    if e.corners and e.boxVis then
+        for i = 1, #e.corners do
+            local ln = e.corners[i]
+            if ln and ln.Visible then ln.Visible = false end
+        end
+        e.boxVis = false
+    end
     if e.line and e.lineVis then e.line.Visible = false; e.lineVis = false end
     if e.label and e.labelVis then e.label.Visible = false; e.labelVis = false end
     if e.hp and e.hpVis then e.hp.Visible = false; e.hpVis = false end
@@ -513,33 +675,54 @@ end
 
 local function destroyEntry(e)
     if e == nil then return end
-    removeDraw(e.box)
+    if e.corners then
+        for i = 1, 8 do
+            local ln = e.corners[i]
+            e.corners[i] = nil
+            removeDraw(ln)
+        end
+        e.corners = nil
+    end
     removeDraw(e.line)
+    e.line = nil
     removeDraw(e.label)
+    e.label = nil
     removeDraw(e.hp)
+    e.hp = nil
+    e.hpVis = false
 end
 
--- Free ESP drawings and per-player scan records for players that left.
--- Runs even while ESP is off, otherwise those references (and the character
--- models they hold) pile up all session and the VM gets slower and slower.
+local function releaseEntry(name, e)
+    if e == nil then return end
+    hideEntry(e)
+    S.entries[name] = nil
+    if e.corners == nil then return end
+    resetEntry(e)
+    if #entryPool < ENTRY_POOL_MAX then
+        entryPool[#entryPool + 1] = e
+    else
+        destroyEntry(e)
+    end
+end
+
+-- Free ESP slots / scan records for players that left.  Liveness comes from the
+-- Players list (names) refreshed in refreshPlayers, never from p.Parent: on this
+-- VM remote property reads may throw or return nil for live players, which made
+-- the old p.Parent check wipe and rebuild every drawing once a second.
 local function pruneGonePlayers()
-    for p, e in pairs(S.entries) do
-        local ok, par = pcall(function() return p.Parent end)
-        if not ok or par == nil then
-            destroyEntry(e)
-            S.entries[p] = nil
-        end
+    local names = S.playerNames
+    if names == nil then return end
+    for key, e in pairs(S.entries) do
+        if not names[key] then releaseEntry(key, e) end
     end
     if S.recs ~= nil then
-        for p in pairs(S.recs) do
-            local ok, par = pcall(function() return p.Parent end)
-            if not ok or par == nil then S.recs[p] = nil end
+        for key in pairs(S.recs) do
+            if not names[key] then S.recs[key] = nil end
         end
     end
     if S.teamCache ~= nil then
-        for p in pairs(S.teamCache) do
-            local ok, par = pcall(function() return p.Parent end)
-            if not ok or par == nil then S.teamCache[p] = nil end
+        for key in pairs(S.teamCache) do
+            if not names[key] then S.teamCache[key] = nil end
         end
     end
 end
@@ -613,7 +796,7 @@ local function updateEsp(vw, vh)
         if t.dist > range then break end
         if drawnN >= maxTargets then break end
         drawnN = drawnN + 1
-        local e = ensureEntry(t.player)
+        local e = ensureEntry(t.label)
         local minX, minY, maxX, maxY, hits = projectBox(t)
         if hits >= 3 and maxX > minX and maxY > minY then
             local bx = math_floor(minX)
@@ -621,7 +804,7 @@ local function updateEsp(vw, vh)
             local bw = math_max(4, math_floor(maxX - minX))
             local bh = math_max(8, math_floor(maxY - minY))
             local cx = math_floor((minX + maxX) * 0.5)
-            local locked = lockedName ~= nil and t.player.Name == lockedName
+            local locked = lockedName ~= nil and t.label == lockedName
             if e._locked ~= locked then
                 e._locked = locked
                 e._col = -1
@@ -630,20 +813,37 @@ local function updateEsp(vw, vh)
                 applyEntryColors(e)
                 e._col = colorGen
             end
-            if e.box then
+            if e.corners then
                 if CFG.espBox then
-                    if e.box.Thickness ~= thickness then e.box.Thickness = thickness end
-                    if e._bx ~= bx or e._by ~= by then
-                        e.box.Position = V2new(bx, by)
-                        e._bx, e._by = bx, by
+                    local cl = math_max(4, math_min(math_floor(math_min(bw, bh) * 0.28 + 0.5), 22))
+                    local need = (e._bx ~= bx or e._by ~= by or e._bw ~= bw or e._bh ~= bh or e._cl ~= cl)
+                    if need or not e.boxVis then
+                        e._bx, e._by, e._bw, e._bh, e._cl = bx, by, bw, bh, cl
+                        local c = e.corners
+                        -- TL
+                        setCornerSeg(c[1], bx, by, bx + cl, by, thickness, true)
+                        setCornerSeg(c[2], bx, by, bx, by + cl, thickness, true)
+                        -- TR
+                        setCornerSeg(c[3], bx + bw, by, bx + bw - cl, by, thickness, true)
+                        setCornerSeg(c[4], bx + bw, by, bx + bw, by + cl, thickness, true)
+                        -- BL
+                        setCornerSeg(c[5], bx, by + bh, bx + cl, by + bh, thickness, true)
+                        setCornerSeg(c[6], bx, by + bh, bx, by + bh - cl, thickness, true)
+                        -- BR
+                        setCornerSeg(c[7], bx + bw, by + bh, bx + bw - cl, by + bh, thickness, true)
+                        setCornerSeg(c[8], bx + bw, by + bh, bx + bw, by + bh - cl, thickness, true)
+                        e.boxVis = true
+                    elseif thickness then
+                        for i = 1, 8 do
+                            local ln = e.corners[i]
+                            if ln and ln.Thickness ~= thickness then ln.Thickness = thickness end
+                        end
                     end
-                    if e._bw ~= bw or e._bh ~= bh then
-                        e.box.Size = V2new(bw, bh)
-                        e._bw, e._bh = bw, bh
-                    end
-                    if not e.boxVis then e.box.Visible = true; e.boxVis = true end
                 elseif e.boxVis then
-                    e.box.Visible = false
+                    for i = 1, 8 do
+                        local ln = e.corners[i]
+                        if ln and ln.Visible then ln.Visible = false end
+                    end
                     e.boxVis = false
                 end
             end
@@ -671,10 +871,17 @@ local function updateEsp(vw, vh)
             end
             if e.label then
                 if CFG.espNames then
-                    local txt = string_fmt("%s  %d  %dm", tostring(t.label or t.player.Name), math_floor(t.hp), math_floor(t.dist))
-                    if e._txt ~= txt then
-                        e.label.Text = txt
-                        e._txt = txt
+                    -- format only when the shown numbers change: one string per
+                    -- change instead of one per target per tick
+                    local hpI = math_floor(t.hp)
+                    local distI = math_floor(t.dist)
+                    if e._ihp ~= hpI or e._idist ~= distI or e._iname ~= t.label then
+                        e._ihp, e._idist, e._iname = hpI, distI, t.label
+                        local txt = string_fmt("%s  %d  %dm", tostring(t.label), hpI, distI)
+                        if e._txt ~= txt then
+                            e.label.Text = txt
+                            e._txt = txt
+                        end
                     end
                     local ly = by - 15
                     if e._lx ~= cx or e._ly ~= ly then
@@ -712,16 +919,11 @@ local function updateEsp(vw, vh)
             hideEntry(e)
         end
     end
-    for p, e in pairs(S.entries) do
+    local names = S.playerNames
+    for key, e in pairs(S.entries) do
         if (e.lastSeen or 0) < ef then
             hideEntry(e)
-            local gone = false
-            pcall(function() gone = p.Parent == nil end)
-            if gone then
-                destroyEntry(e)
-                S.entries[p] = nil
-                if S.recs ~= nil then S.recs[p] = nil end
-            end
+            if names ~= nil and not names[key] then releaseEntry(key, e) end
         end
     end
 end
@@ -761,7 +963,18 @@ local function readHealth(rec)
         end
         if S.humHealthMode then
             local okV, v = pcall(propGet, hum, "Health")
-            if okV then hp = v end
+            if okV then
+                hp = v
+            elseif rec.char ~= nil then
+                -- cached humanoid went stale: resolve the current one once
+                local okF, nh = pcall(findByClass, rec.char, "Humanoid")
+                if okF and nh ~= nil then
+                    rec.hum = nh
+                    hum = nh
+                    local ok2, v2 = pcall(propGet, nh, "Health")
+                    if ok2 then hp = v2 end
+                end
+            end
         end
         if S.humMaxMode then
             local okV, v = pcall(propGet, hum, "MaxHealth")
@@ -775,10 +988,22 @@ local function readHealth(rec)
             rec.maxObj = findNumberValue(rec.char, MAXHP_NAMES) or findNumberValue(hum, MAXHP_NAMES)
         end
         if hp == nil and rec.hpObj ~= nil then
-            if rec.hpObj.Parent ~= nil then pcall(function() hp = rec.hpObj.Value end) else rec.hpObj = nil end
+            local okP, par = pcall(propGet, rec.hpObj, "Parent")
+            if okP and par ~= nil then
+                local okV, v = pcall(propGet, rec.hpObj, "Value")
+                if okV then hp = v end
+            else
+                rec.hpObj = nil
+            end
         end
         if maxHp == nil and rec.maxObj ~= nil then
-            if rec.maxObj.Parent ~= nil then pcall(function() maxHp = rec.maxObj.Value end) else rec.maxObj = nil end
+            local okP, par = pcall(propGet, rec.maxObj, "Parent")
+            if okP and par ~= nil then
+                local okV, v = pcall(propGet, rec.maxObj, "Value")
+                if okV then maxHp = v end
+            else
+                rec.maxObj = nil
+            end
         end
     end
     if hp == nil then hp = 100 end
@@ -790,44 +1015,78 @@ local function byDist(a, b)
     return a.dist < b.dist
 end
 
--- Fresh scan every frame (the original technique): read each player's
--- Character and parts straight from the tree, no caches, no polls.
-local function scanChar(ch, playerObj, camPos, rec)
-    local okH, head = pcall(findByChild, ch, "Head")
-    if not okH then head = nil end
-    if head == nil then return nil end
-    local hp, maxHp = nil, nil
-    local okHum, hum = pcall(findByClass, ch, "Humanoid")
-    if not okHum then hum = nil end
+-- Scan a character.  Head / Humanoid / torso / leg are resolved once per
+-- character and kept in the record; a cached part is re-resolved only when its
+-- Position (or Humanoid read) fails, so the hot loop is not doing
+-- FindFirstChild x9 per player per tick.
+local function scanChar(ch, name, camPos, rec)
     if rec == nil then rec = {} end
     if rec.char ~= ch then
         rec.char = ch
         rec.healthScanned = false
         rec.hpObj = nil
         rec.maxObj = nil
+        rec.head = nil
+        rec.hum = nil
+        rec.torso = nil
+        rec.leg = nil
     end
-    rec.player = playerObj
-    rec.head = head
-    rec.hum = hum
-    local okName, nm = pcall(propGet, playerObj, "Name")
-    rec.label = okName and nm or "?"
-    hp, maxHp = readHealth(rec)
-    if hp == nil or hp <= 0 then return nil end
+    rec.label = name
+
     local pos = nil
-    local okP, pv = pcall(propGet, head, "Position")
-    if okP then pos = pv end
-    if pos == nil then return nil end
-    local torso = findAnyChild(ch, TORSO_NAMES)
-    local leg = findAnyChild(ch, LEG_NAMES)
-    local torsoPos, legPos = nil, nil
+    local head = rec.head
+    if head ~= nil then
+        local okP, pv = pcall(propGet, head, "Position")
+        if okP then pos = pv end
+    end
+    if pos == nil then
+        local okH, h = pcall(findByChild, ch, "Head")
+        if okH then head = h else head = nil end
+        if head == nil then return nil end
+        rec.head = head
+        local okP, pv = pcall(propGet, head, "Position")
+        if not okP or pv == nil then return nil end
+        pos = pv
+    end
+
+    if rec.hum == nil then
+        local okHum, h = pcall(findByClass, ch, "Humanoid")
+        if okHum then rec.hum = h end
+    end
+
+    local hp, maxHp = readHealth(rec)
+    if hp == nil or hp <= 0 then return nil end
+
+    local torsoPos = nil
+    local torso = rec.torso
     if torso ~= nil then
         local okT, tp = pcall(propGet, torso, "Position")
-        if okT then torsoPos = tp end
+        if okT and tp ~= nil then torsoPos = tp end
     end
+    if torsoPos == nil then
+        torso = findAnyChild(ch, TORSO_NAMES)
+        rec.torso = torso
+        if torso ~= nil then
+            local okT, tp = pcall(propGet, torso, "Position")
+            if okT then torsoPos = tp end
+        end
+    end
+
+    local legPos = nil
+    local leg = rec.leg
     if leg ~= nil then
         local okL, lp = pcall(propGet, leg, "Position")
-        if okL then legPos = lp end
+        if okL and lp ~= nil then legPos = lp end
     end
+    if legPos == nil then
+        leg = findAnyChild(ch, LEG_NAMES)
+        rec.leg = leg
+        if leg ~= nil then
+            local okL, lp = pcall(propGet, leg, "Position")
+            if okL then legPos = lp end
+        end
+    end
+
     rec.pos = pos
     rec.hp = hp
     rec.maxHp = maxHp
@@ -844,25 +1103,27 @@ end
 
 local function collectTargets(camPos, frame)
     local n = 0
-    local myChar = nil
-    pcall(function() myChar = LP.Character end)
-    if myChar ~= nil then S.myChar = myChar end
+    local okM, myChar = pcall(propGet, LP, "Character")
+    if okM and myChar ~= nil then S.myChar = myChar end
     myChar = S.myChar
     local recs = S.recs
     if recs == nil then recs = {}; S.recs = recs end
-    for i = 1, #S.players do
-        local p = S.players[i]
-        local ch = nil
-        local okC, cv = pcall(propGet, p, "Character")
-        if okC then ch = cv end
-        if ch ~= nil and ch ~= myChar then
-            if not isAlly(p, ch) then
-                local slot = recs[p]
-                if slot == nil then slot = {}; recs[p] = slot end
-                local okS, rec = pcall(scanChar, ch, p, camPos, slot)
-                if okS and rec ~= nil then
-                    n = n + 1
-                    tbuf[n] = rec
+    local list = S.players
+    local names = S.playerNameList
+    for i = 1, #list do
+        local p = list[i]
+        local key = names and names[i] or nil
+        if key ~= nil then
+            local okC, ch = pcall(propGet, p, "Character")
+            if okC and ch ~= nil and ch ~= myChar then
+                if not isAlly(p, ch, key) then
+                    local slot = recs[key]
+                    if slot == nil then slot = {}; recs[key] = slot end
+                    local okS, rec = pcall(scanChar, ch, key, camPos, slot)
+                    if okS and rec ~= nil then
+                        n = n + 1
+                        tbuf[n] = rec
+                    end
                 end
             end
         end
@@ -894,17 +1155,14 @@ end
 -- Any weapon model mounted on the camera has a RootPart (AR15, M18, ...).
 -- Scan camera children for the active one instead of hardcoding AR15.
 local function findWeaponModel(cam)
-    local kids = nil
-    pcall(function() kids = cam:GetChildren() end)
-    if kids == nil then return nil end
+    local okK, kids = pcall(callGetChildren, cam)
+    if not okK or kids == nil then return nil end
     for i = 1, #kids do
         local k = kids[i]
-        local cls = nil
-        pcall(function() cls = k.ClassName end)
-        if cls == "Model" then
-            local root = nil
-            pcall(function() root = k:FindFirstChild("RootPart") end)
-            if root ~= nil then return k, root end
+        local okC, cls = pcall(propGet, k, "ClassName")
+        if okC and cls == "Model" then
+            local okR, root = pcall(findByChild, k, "RootPart")
+            if okR and root ~= nil then return k, root end
         end
     end
     return nil
@@ -919,24 +1177,28 @@ local function rebuildWeaponCache(cam)
     if model == nil then return end
     weapon.model = model
     weapon.root = root
-    local desc = nil
-    pcall(function() desc = model:GetDescendants() end)
-    if desc == nil then return end
+    local okD, desc = pcall(callGetDescendants, model)
+    if not okD or desc == nil then return end
     local rcf = nil
-    pcall(function() rcf = root.CFrame end)
-    local look = rcf and rcf.LookVector or nil
-    local rpos = rcf and rcf.Position or nil
+    local okCf, cf = pcall(propGet, root, "CFrame")
+    if okCf then rcf = cf end
+    local look, rpos = nil, nil
+    if rcf ~= nil then
+        local okL, lv = pcall(propGet, rcf, "LookVector")
+        if okL then look = lv end
+        local okP, pv = pcall(propGet, rcf, "Position")
+        if okP then rpos = pv end
+    end
     local best, bestScore = nil, nil
     local first = nil
     for i = 1, #desc do
         local d = desc[i]
-        local nm, cls = nil, nil
-        pcall(function() nm = d.Name; cls = d.ClassName end)
-        if nm ~= nil and cls ~= nil and isPartClass(cls) and muzzleCandidate(nm) then
+        local okN, nm = pcall(propGet, d, "Name")
+        local okC, cls = pcall(propGet, d, "ClassName")
+        if okN and okC and nm ~= nil and cls ~= nil and isPartClass(cls) and muzzleCandidate(nm) then
             if first == nil then first = d end
-            local p = nil
-            pcall(function() p = d.Position end)
-            if p ~= nil then
+            local okP, p = pcall(propGet, d, "Position")
+            if okP and p ~= nil then
                 local score = 0
                 if look ~= nil and rpos ~= nil then
                     score = (p.X - rpos.X) * look.X + (p.Y - rpos.Y) * look.Y + (p.Z - rpos.Z) * look.Z
@@ -992,14 +1254,12 @@ local function getWeaponFrame(cam, now)
 end
 
 local function updateCamRight(cam, now)
-    if S.camRightAt ~= nil and (now - S.camRightAt) < 1.0 then return end
-    S.camRightAt = now
-    local right = nil
-    pcall(function()
-        local cf = cam.CFrame
-        if cf ~= nil then right = cf.RightVector end
-    end)
-    if right ~= nil then S.camRight = right end
+    -- always refresh: stale right-vector makes boxes lag/warp when turning
+    local okCf, cf = pcall(propGet, cam, "CFrame")
+    if okCf and cf ~= nil then
+        local okR, right = pcall(propGet, cf, "RightVector")
+        if okR and right ~= nil then S.camRight = right end
+    end
 end
 
 -- ===== aimbot ===============================================================
@@ -1021,8 +1281,8 @@ local aim = {
     slowUntil = nil,
 }
 
-local AIM_LOW_SENS = 0.10   -- slider minimum: sensitivity forced on fresh lock
-local AIM_LOCK_SLOW = 0.5   -- seconds held at that minimum
+local AIM_LOW_SENS = 0.08   -- forced low gain on fresh lock (softer entry)
+local AIM_LOCK_SLOW = 0.35  -- seconds held at low gain before releasing to user sens
 
 local OFF_CHEST_UP    = V3new(0, 0.75, 0)
 local OFF_CHEST_DOWN  = V3new(0, -0.8, 0)
@@ -1114,7 +1374,7 @@ local function pickLocked(cx, cy, wf)
     for i = 1, #tbuf do
         local t = tbuf[i]
         local inRange = t.dist <= range
-        local isCur = (t.player == cur)
+        local isCur = (t.label == cur)
         if isCur or inRange then
             local cand = projectAim(t, cx, cy, wf)
             if isCur then
@@ -1192,21 +1452,41 @@ local function sendAimDelta(dx, dy, dt)
     local k = (dt or (1 / AIM_REF_HZ)) * AIM_REF_HZ
     if k < 0.05 then k = 0.05 elseif k > 3 then k = 3 end
     adaptGain(dx, dy, k)
-    -- error-proportional boost: recoil kicks the point far off, snap back hard;
-    -- near the target the boost fades to 1 so it stays steady instead of jittering.
     local err = math_sqrt(dx * dx + dy * dy)
     if err < 1.0 then return end
+
+    -- soft entry while slowUntil is active: no error boost, tighter per-tick
+    -- cap, and a ramp so the first frames don't yank the crosshair.
+    local soft = 1.0
+    local su = aim.slowUntil
+    if su ~= nil then
+        local remain = su - os_clock()
+        if remain > 0 then
+            -- ramp 0.25 → 1.0 over the slow window
+            soft = 0.25 + 0.75 * (1.0 - math_min(1.0, remain / AIM_LOCK_SLOW))
+        end
+    end
+
     local boost = 1
-    if err > 48 then boost = 1.30
-    elseif err > 20 then boost = 1.15 end
-    local mx = dx * aim.gx * boost * k
-    local my = dy * aim.gy * boost * k
+    if soft >= 0.99 then
+        if err > 48 then boost = 1.30
+        elseif err > 20 then boost = 1.15 end
+    end
+    local mx = dx * aim.gx * boost * k * soft
+    local my = dy * aim.gy * boost * k * soft
     local len = math_sqrt(mx * mx + my * my)
     -- never overshoot the target in a single step: soft landing near center.
     -- Fractions are per 60 Hz frame, converted to this tick's dt so the
     -- remaining-error decay is the same regardless of tick rate.
     local frac
-    if err < 14 then frac = 1 - (0.45 ^ k) else frac = 1 - (0.20 ^ k) end
+    if soft < 0.99 then
+        -- during lock-in: take a smaller bite of the error each tick
+        frac = 1 - (0.65 ^ k)
+    elseif err < 14 then
+        frac = 1 - (0.45 ^ k)
+    else
+        frac = 1 - (0.20 ^ k)
+    end
     local cap = err * frac
     if err > 0.001 and len > cap then
         local scale = cap / len
@@ -1214,7 +1494,7 @@ local function sendAimDelta(dx, dy, dt)
         my = my * scale
         len = cap
     end
-    local maxStep = AIM_MAX_STEP * k
+    local maxStep = AIM_MAX_STEP * k * soft
     if len > maxStep then
         local scale = maxStep / len
         mx = mx * scale
@@ -1259,11 +1539,7 @@ local function runAimbot(cx, cy, wf)
     local best, holding = pickLocked(cx, cy, wf)
     if best == nil then
         if holding then
-            if aim.target ~= nil then
-                local nm = nil
-                pcall(function() nm = aim.target.Name end)
-                if nm ~= nil then S.locked = nm end
-            end
+            if aim.target ~= nil then S.locked = aim.target end
             aim.locked = true
             return
         end
@@ -1272,8 +1548,8 @@ local function runAimbot(cx, cy, wf)
         S.locked = nil
         return
     end
-    if aim.target ~= best.t.player then
-        aim.target = best.t.player
+    if aim.target ~= best.t.label then
+        aim.target = best.t.label
         aim.since = now
         aim.remX, aim.remY = 0, 0
         aim.lastDx, aim.lastDy = 0, 0
@@ -1285,7 +1561,7 @@ local function runAimbot(cx, cy, wf)
         aim.gx = low
         aim.gy = low
     end
-    S.locked = best.t.player.Name
+    S.locked = best.t.label
     aim.locked = true
     if best.dx ~= 0 or best.dy ~= 0 then
         sendAimDelta(best.dx, best.dy, dt)
@@ -1304,7 +1580,7 @@ local function tick()
 
     if S.vpAt == nil or (now - S.vpAt) >= 0.5 then
         S.vpAt = now
-        local ok, vp = pcall(function() return cam.ViewportSize end)
+        local ok, vp = pcall(propGet, cam, "ViewportSize")
         if ok and vp ~= nil then
             S.vw, S.vh = vp.X, vp.Y
         end
@@ -1343,8 +1619,24 @@ local function tick()
     end
 end
 
-local genToken = ((_G.__TTK_ASSIST_GEN or 0) + 1)
+local genToken = (_G.__TTK_ASSIST_GEN or 0)
+if type(getgenv) == "function" then
+    pcall(function()
+        local gv = getgenv()
+        if type(gv) == "table" then
+            local g = gv.__TTK_ASSIST_GEN
+            if type(g) == "number" and g > genToken then genToken = g end
+        end
+    end)
+end
+genToken = genToken + 1
 _G.__TTK_ASSIST_GEN = genToken
+if type(getgenv) == "function" then
+    pcall(function()
+        local gv = getgenv()
+        if type(gv) == "table" then gv.__TTK_ASSIST_GEN = genToken end
+    end)
+end
 local function staleGen()
     return (_G.__TTK_ASSIST_GEN or 0) ~= genToken
 end
@@ -1352,10 +1644,9 @@ end
 local conns = {}
 local stopAll
 local disposed = false
--- Paced loop instead of RenderStepped: an unthrottled client (4k+ fps) fires
--- RenderStepped thousands of times per second and every callback is a Lua/VM
--- round-trip. A timer-paced task only wakes the script updateHz times per
--- second, so the client keeps its frame rate while the script stays responsive.
+-- Paced loop: only wakes updateHz times/sec so an unthrottled client (3k+ fps)
+-- does not pay a Lua round-trip every render frame. ESP smoothness comes from
+-- a high enough updateHz + always-fresh camRight, not from RenderStepped.
 task.spawn(function()
     while not S.stop do
         if staleGen() then stopAll() break end
@@ -1442,6 +1733,61 @@ local function beginKeyCapture()
     log("aim key: press the key you want")
 end
 
+-- ===== UI value sync ========================================================
+-- The config must follow whatever the menu shows, even if the host UI never
+-- fires our callbacks: poll the live widget values and mirror them into CFG.
+
+local function applyUiValue(w, raw)
+    local kind = w.kind
+    local key = w.key
+    if kind == "toggle" then
+        local v = (raw == true or raw == 1 or raw == "true")
+        if CFG[key] ~= v then
+            CFG[key] = v
+            S.cfgDirty = true
+        end
+    elseif kind == "int" or kind == "combo" then
+        local n = tonumber(raw)
+        if n == nil then return end
+        n = math_floor(n + 0.5)
+        if kind == "combo" then
+            if n < 0 then n = 0 elseif n > #AIM_PARTS - 1 then n = #AIM_PARTS - 1 end
+        end
+        if CFG[key] ~= n then
+            CFG[key] = n
+            S.cfgDirty = true
+        end
+    elseif kind == "float" then
+        local n = tonumber(raw)
+        if n == nil then return end
+        if CFG[key] ~= n then
+            CFG[key] = n
+            S.cfgDirty = true
+        end
+    end
+end
+
+local function syncFromUi()
+    local ui = MatchaUI
+    if ui == nil then return end
+    local list = S.uiWidgets
+    if list == nil then return end
+    local okG, getFn = pcall(propGet, ui, "GetValue")
+    if not okG or type(getFn) ~= "function" then return end
+    for i = 1, #list do
+        local w = list[i]
+        if w.kind ~= nil then
+            local ok, raw = pcall(callGetValue, ui, w.id)
+            if ok then
+                if raw ~= nil then w.seen = true end
+                if w.seen and (raw ~= nil or w.kind == "toggle") then
+                    applyUiValue(w, raw)
+                end
+            end
+        end
+    end
+end
+
 -- ===== team / config thread =================================================
 
 task.spawn(function()
@@ -1459,19 +1805,14 @@ task.spawn(function()
             pcall(refreshMyTeam)
         end
         if S.aimKeyWidget ~= nil then
-            pcall(function()
-                local w = S.aimKeyWidget
-                if type(w.GetKey) == "function" then
-                    local k = w:GetKey()
-                    if type(k) == "number" then
-                        k = math_floor(k + 0.5)
-                        if k >= 1 and k <= 255 and k ~= CFG.aimKeyCode then
-                            CFG.aimKeyCode = k
-                            S.cfgDirty = true
-                        end
-                    end
+            local okK, k = pcall(callGetKey, S.aimKeyWidget)
+            if okK and type(k) == "number" then
+                k = math_floor(k + 0.5)
+                if k >= 1 and k <= 255 and k ~= CFG.aimKeyCode then
+                    CFG.aimKeyCode = k
+                    S.cfgDirty = true
                 end
-            end)
+            end
         elseif S.captureKey ~= nil then
             local cap = S.captureKey
             local vk = firstKeyDown()
@@ -1488,10 +1829,20 @@ task.spawn(function()
                 log("aim key: cancelled")
             end
         end
+        if (now - (S.uiPollAt or 0)) >= 0.05 then
+            S.uiPollAt = now
+            pcall(syncFromUi)
+        end
         if S.cfgDirty and (now - lastSave) >= 0.4 then
             lastSave = now
             S.cfgDirty = false
             saveConfig()
+        end
+        -- nudge the VM's collector so short-lived tables/vectors piling up in
+        -- the hot loop never turn into a long GC pause
+        if (now - (S.gcAt or 0)) >= 5.0 then
+            S.gcAt = now
+            if type(gcStepFn) == "function" then pcall(gcStepFn, "step") end
         end
     end
 end)
@@ -1528,31 +1879,49 @@ local function toggleAlly()
     S.cfgDirty = true
 end
 
+local function getUI()
+    if uiUsable(MatchaUI) then return MatchaUI end
+    local u = uiLookup()
+    if uiUsable(u) then
+        MatchaUI = u
+        return u
+    end
+    return nil
+end
+
+local function uiWarn(msg)
+    print("[TTK] UI: " .. tostring(msg))
+end
+
 local function refreshUi()
-    if type(MatchaUI) ~= "table" or type(MatchaUI.AddTab) ~= "function" then return false end
-    if type(MatchaUI.RemoveTab) == "function" then pcall(MatchaUI.RemoveTab, "TTK Assist") end
+    local ui = getUI()
+    if ui == nil then return false end
+    pcall(function()
+        if type(ui.RemoveTab) == "function" then ui.RemoveTab("TTK Assist") end
+    end)
 
     local widgets = {}
-    local function remember(id, key)
-        widgets[#widgets + 1] = { id = id, key = key }
+    local function remember(id, key, kind)
+        widgets[#widgets + 1] = { id = id, key = key, kind = kind }
     end
 
     local function regToggle(sec, id, label, key)
-        remember(id, key)
-        pcall(function()
+        remember(id, key, "toggle")
+        local okR, errR = pcall(function()
             sec:Toggle(id, label, CFG[key] == true, function(on)
-                local v = (on == true or on == 1)
+                local v = (on == true or on == 1 or on == "true")
                 if CFG[key] ~= v then
                     CFG[key] = v
                     S.cfgDirty = true
                 end
             end)
         end)
+        if not okR then uiWarn("Toggle " .. tostring(id) .. " failed: " .. tostring(errR)) end
     end
 
     local function regInt(sec, id, label, mn, mx, key)
-        remember(id, key)
-        pcall(function()
+        remember(id, key, "int")
+        local okR, errR = pcall(function()
             sec:SliderInt(id, label, mn, mx, CFG[key], function(v)
                 if type(v) ~= "number" then return end
                 local n = math_floor(v + 0.5)
@@ -1562,11 +1931,12 @@ local function refreshUi()
                 end
             end)
         end)
+        if not okR then uiWarn("SliderInt " .. tostring(id) .. " failed: " .. tostring(errR)) end
     end
 
     local function regFloat(sec, id, label, mn, mx, key, fmt)
-        remember(id, key)
-        pcall(function()
+        remember(id, key, "float")
+        local okR, errR = pcall(function()
             sec:SliderFloat(id, label, mn, mx, CFG[key], fmt or "%.2f", function(v)
                 if type(v) ~= "number" then return end
                 if CFG[key] ~= v then
@@ -1575,6 +1945,7 @@ local function refreshUi()
                 end
             end)
         end)
+        if not okR then uiWarn("SliderFloat " .. tostring(id) .. " failed: " .. tostring(errR)) end
     end
 
     local function regColor(sec, id, label, key)
@@ -1590,13 +1961,13 @@ local function refreshUi()
         end)
     end
 
-    local ok = pcall(function()
-        MatchaUI.AddTab("TTK Assist", function(tab)
+    local ok, err = pcall(function()
+        ui.AddTab("TTK Assist", function(tab)
             local secAim = tab:Section("Aimbot", "Left")
             regToggle(secAim, "ttk_aim", "Aimbot", "aimbot")
             regToggle(secAim, "ttk_sticky", "Sticky target", "aimSticky")
-            remember("ttk_aimpart", "aimPart")
-            pcall(function()
+            remember("ttk_aimpart", "aimPart", "combo")
+            local okC, errC = pcall(function()
                 secAim:Combo("ttk_aimpart", "Aim point", AIM_PARTS, CFG.aimPart or 0, function(idx)
                     local n = tonumber(idx)
                     if n == nil then return end
@@ -1608,6 +1979,7 @@ local function refreshUi()
                     end
                 end)
             end)
+            if not okC then uiWarn("Combo ttk_aimpart failed: " .. tostring(errC)) end
             regInt(secAim, "ttk_fov", "FOV (px)", 20, 600, "aimFov")
             regFloat(secAim, "ttk_sens", "Sensitivity", 0.10, 4.00, "aimSens", "%.2f")
             -- native Matcha keybind pill in its own section: click it, press any key
@@ -1644,16 +2016,20 @@ local function refreshUi()
             pcall(function() secTeam:Button("Ally: toggle selected", toggleAlly) end)
         end)
     end)
-    if not ok then return false end
+    if not ok then
+        uiWarn("AddTab failed: " .. tostring(err))
+        return false
+    end
+    S.uiWidgets = widgets
 
     -- config file is the source of truth: push it into the widgets.
     -- twice, in case the host UI applies its own defaults right after AddTab.
-    if type(MatchaUI.SetValue) == "function" then
+    if type(ui.SetValue) == "function" then
         local function pushValues()
             if S.stop or staleGen() then return end
             for i = 1, #widgets do
                 local w = widgets[i]
-                pcall(MatchaUI.SetValue, w.id, CFG[w.key])
+                pcall(function() ui.SetValue(w.id, CFG[w.key]) end)
             end
             if S.aimKeyWidget ~= nil then
                 pcall(function()
@@ -1680,6 +2056,8 @@ stopAll = function()
     S.stop = true
     for _, e in pairs(S.entries) do destroyEntry(e) end
     S.entries = {}
+    for i = 1, #entryPool do destroyEntry(entryPool[i]) end
+    entryPool = {}
     if fovCircle ~= nil then
         removeDraw(fovCircle.obj)
         fovCircle = nil
@@ -1692,8 +2070,18 @@ stopAll = function()
     for i = 1, #all do removeDraw(all[i]) end
     S.captureKey = nil
     S.aimKeyWidget = nil
+    S.uiWidgets = nil
     S.cfgDirty = false
     saveConfig()
+    -- remove our tab unless a newer instance already owns the name
+    if not staleGen() then
+        local ui = MatchaUI
+        if ui ~= nil then
+            pcall(function()
+                if type(ui.RemoveTab) == "function" then ui.RemoveTab("TTK Assist") end
+            end)
+        end
+    end
     print("[TTK] stopped")
 end
 
@@ -1714,3 +2102,16 @@ do
 end
 local tabOk = refreshUi()
 print("[TTK] loaded | UI=" .. tostring(tabOk) .. " | aim=RMB | config=" .. CONFIG_FILE)
+if not tabOk then
+    task.spawn(function()
+        for i = 1, 20 do
+            task.wait(0.5)
+            if S.stop or staleGen() then return end
+            if refreshUi() then
+                print("[TTK] UI registered on retry " .. tostring(i))
+                return
+            end
+        end
+        print("[TTK] UI unavailable: Matcha UI global not found")
+    end)
+end
