@@ -1,12 +1,4 @@
--- ============================================================================
---  TTK Assist - ratman4080
---  game: TTK Testing (place 120189115846709 / universe 10090256806)
---  Drawing + WorldToScreen + mousemoverel only. No Instance/UDim2/Enum.
---  Config: persisted to workspace (ttk_assist_config.lua) and pushed into UI.
--- ============================================================================
 
--- Globals can live in the trimmed chunk env, _G, getgenv() or getrenv() depending
--- on the Matcha build, so probe all of them (and tolerate userdata proxies).
 local function probeTable(tbl, name, seen)
     if tbl == nil then return nil end
     local tt = type(tbl)
@@ -155,6 +147,7 @@ local V3new = Vector3.new
 local CFG = {
     aimbot        = true,
     aimPart       = 0,      -- 0 Head / 1 Chest / 2 Torso / 3 Legs
+    aimMode       = 1,      -- 0 closest distance / 1 closest to FOV center
     aimFov        = 160,
     aimSens       = 0.40,
     aimSticky     = true,
@@ -172,6 +165,7 @@ local CFG = {
 }
 
 local AIM_PARTS = { "Head", "Chest", "Torso", "Legs" }
+local AIM_MODES = { "Closest distance", "Closest to FOV center" }
 
 local PAL = {
     enemy  = { 255, 80, 80 },
@@ -183,7 +177,7 @@ local PAL = {
 }
 
 local CONFIG_FILE = "ttk_assist_config.lua"
-local INT_KEYS = { "aimPart", "aimFov", "espRange", "espMaxTargets", "espThickness", "updateHz", "aimKeyCode" }
+local INT_KEYS = { "aimPart", "aimMode", "aimFov", "espRange", "espMaxTargets", "espThickness", "updateHz", "aimKeyCode" }
 local LEGACY_PARTS = { Cabeza = 0, Head = 0, Pecho = 1, Chest = 1, Torso = 2, Piernas = 3, Legs = 3 }
 
 local function clamp255(v)
@@ -200,6 +194,7 @@ local function normalizeConfig()
         if v ~= nil then CFG[k] = math_floor(v + 0.5) end
     end
     if CFG.aimPart < 0 then CFG.aimPart = 0 elseif CFG.aimPart > #AIM_PARTS - 1 then CFG.aimPart = #AIM_PARTS - 1 end
+    if CFG.aimMode < 0 then CFG.aimMode = 0 elseif CFG.aimMode > #AIM_MODES - 1 then CFG.aimMode = #AIM_MODES - 1 end
     CFG.aimFov = math_max(20, math_min(600, CFG.aimFov or 160))
     CFG.aimSens = math_max(0.10, math_min(4.00, tonumber(CFG.aimSens) or 0.40))
     CFG.espRange = math_max(100, math_min(2500, CFG.espRange or 600))
@@ -1371,6 +1366,7 @@ local function pickLocked(cx, cy, wf)
     local curTarget, curCand = nil, nil
     local best, bestScore = nil, math_huge
     local range = CFG.espRange or 600
+    local byDistance = (CFG.aimMode or 1) == 0
     for i = 1, #tbuf do
         local t = tbuf[i]
         local inRange = t.dist <= range
@@ -1382,8 +1378,10 @@ local function pickLocked(cx, cy, wf)
                 curCand = cand
             end
             if cand ~= nil and inRange and cand.fovD2 <= r2 then
-                if cand.aimD2 < bestScore then
-                    bestScore = cand.aimD2
+                -- Both modes acquire only on-screen targets inside FOV and range.
+                local score = byDistance and t.dist or cand.fovD2
+                if score < bestScore then
+                    bestScore = score
                     best = cand
                 end
             end
@@ -1751,7 +1749,8 @@ local function applyUiValue(w, raw)
         if n == nil then return end
         n = math_floor(n + 0.5)
         if kind == "combo" then
-            if n < 0 then n = 0 elseif n > #AIM_PARTS - 1 then n = #AIM_PARTS - 1 end
+            local maxIndex = key == "aimMode" and (#AIM_MODES - 1) or (#AIM_PARTS - 1)
+            if n < 0 then n = 0 elseif n > maxIndex then n = maxIndex end
         end
         if CFG[key] ~= n then
             CFG[key] = n
@@ -1980,6 +1979,20 @@ local function refreshUi()
                 end)
             end)
             if not okC then uiWarn("Combo ttk_aimpart failed: " .. tostring(errC)) end
+            remember("ttk_aimmode", "aimMode", "combo")
+            local okM, errM = pcall(function()
+                secAim:Combo("ttk_aimmode", "Target selection", AIM_MODES, CFG.aimMode or 1, function(idx)
+                    local n = tonumber(idx)
+                    if n == nil then return end
+                    n = math_floor(n + 0.5)
+                    if n < 0 then n = 0 elseif n > #AIM_MODES - 1 then n = #AIM_MODES - 1 end
+                    if CFG.aimMode ~= n then
+                        CFG.aimMode = n
+                        S.cfgDirty = true
+                    end
+                end)
+            end)
+            if not okM then uiWarn("Combo ttk_aimmode failed: " .. tostring(errM)) end
             regInt(secAim, "ttk_fov", "FOV (px)", 20, 600, "aimFov")
             regFloat(secAim, "ttk_sens", "Sensitivity", 0.10, 4.00, "aimSens", "%.2f")
             -- native Matcha keybind pill in its own section: click it, press any key
